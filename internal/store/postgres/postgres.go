@@ -1,0 +1,112 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/al-bo/rd-linkforge/internal/auth"
+	"github.com/al-bo/rd-linkforge/internal/link"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	_ "embed"
+)
+
+var _ link.Store = (*LinkStore)(nil)
+var _ auth.UserStore = (*UserStore)(nil)
+
+//go:embed schema.sql
+var schema string
+
+// Migrate creates the tables and the indexes that are missing. It can run again.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	_, err := pool.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol)
+
+	if err != nil {
+		return fmt.Errorf("storage: postgres migrate error: %w", err)
+	}
+
+	return nil
+}
+
+type LinkStore struct {
+	pool *pgxpool.Pool
+}
+
+func NewLinkStore(pool *pgxpool.Pool) *LinkStore {
+	return &LinkStore{
+		pool: pool,
+	}
+}
+func (s *LinkStore) Delete(ctx context.Context, id uint64) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("postgres: delete link: %w", err)
+	}
+
+	if id > math.MaxInt64 {
+		return fmt.Errorf("postgres: delete link: %w", link.ErrNotFound)
+	}
+
+	r, err := s.pool.Exec(ctx, "DELETE from links WHERE id = $1", int64(id))
+
+	if err != nil {
+		return fmt.Errorf("postgres: delete link: %w", err)
+	}
+
+	if r.RowsAffected() == 0 {
+		return fmt.Errorf("postgres: delete link: %w", link.ErrNotFound)
+	}
+
+	return nil
+}
+
+func (s *LinkStore) ByCode(ctx context.Context, code string) (link.Link, error) {
+	if err := ctx.Err(); err != nil {
+		return link.Link{}, fmt.Errorf("postgres: byCode error: %w", err)
+	}
+
+	var l link.Link
+	var id int64
+	var expiresAt pgtype.Timestamptz
+
+	query := `SELECT id, code, target_url, owner_id, created_at, expires_at
+	FROM links
+	WHERE code = $1`
+
+	err := s.pool.QueryRow(ctx, query, code).Scan(
+		id,
+		&l.Code,
+		&l.Target,
+		&l.OwnerID,
+		&l.CreatedAt,
+		expiresAt,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return link.Link{}, fmt.Errorf("postgres: byCode error: %w", link.ErrNotFound)
+	} else if err != nil {
+		return link.Link{}, fmt.Errorf("postgres: byCode error: %w", err)
+	}
+
+	l.ID = uint64(id)
+	l.CreatedAt = l.CreatedAt.UTC()
+
+	if expiresAt.Valid {
+		l.ExpiresAt = expiresAt.Time.UTC()
+	}
+
+	return l, nil
+}
+
+type UserStore struct {
+	pool *pgxpool.Pool
+}
+
+func NewUserStore(pool *pgxpool.Pool) *UserStore {
+	return &UserStore{
+		pool: pool,
+	}
+}
