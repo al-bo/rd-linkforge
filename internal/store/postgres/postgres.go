@@ -50,7 +50,7 @@ func (s *LinkStore) Delete(ctx context.Context, id uint64) error {
 		return fmt.Errorf("postgres: delete link: %w", link.ErrNotFound)
 	}
 
-	r, err := s.pool.Exec(ctx, "DELETE from links WHERE id = $1", int64(id))
+	r, err := s.pool.Exec(ctx, deleteLinkQuery, int64(id))
 
 	if err != nil {
 		return fmt.Errorf("postgres: delete link: %w", err)
@@ -72,17 +72,13 @@ func (s *LinkStore) ByCode(ctx context.Context, code string) (link.Link, error) 
 	var id int64
 	var expiresAt pgtype.Timestamptz
 
-	query := `SELECT id, code, target_url, owner_id, created_at, expires_at
-	FROM links
-	WHERE code = $1`
-
-	err := s.pool.QueryRow(ctx, query, code).Scan(
-		id,
+	err := s.pool.QueryRow(ctx, linkByCodeQuery, code).Scan(
+		&id,
 		&l.Code,
 		&l.Target,
 		&l.OwnerID,
 		&l.CreatedAt,
-		expiresAt,
+		&expiresAt,
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -99,6 +95,10 @@ func (s *LinkStore) ByCode(ctx context.Context, code string) (link.Link, error) 
 	}
 
 	return l, nil
+}
+
+func (s *LinkStore) Create(ctx context.Context, l link.Link) (link.Link, error) {
+	return link.Link{}, nil
 }
 
 type UserStore struct {
