@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/al-bo/rd-linkforge/internal/auth"
 	"github.com/al-bo/rd-linkforge/internal/link"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -98,7 +100,123 @@ func (s *LinkStore) ByCode(ctx context.Context, code string) (link.Link, error) 
 }
 
 func (s *LinkStore) Create(ctx context.Context, l link.Link) (link.Link, error) {
-	return link.Link{}, nil
+	if err := ctx.Err(); err != nil {
+		return link.Link{}, fmt.Errorf("postgres: create error: %w", err)
+	}
+
+	var id int64
+	var created time.Time
+
+	createdAt := pgtype.Timestamptz{
+		Time:  l.CreatedAt,
+		Valid: !l.CreatedAt.IsZero(),
+	}
+
+	expiresAt := pgtype.Timestamptz{
+		Time:  l.ExpiresAt,
+		Valid: !l.ExpiresAt.IsZero(),
+	}
+
+	err := s.pool.QueryRow(
+		ctx,
+		createLinkQuery,
+		l.Code,
+		l.Target,
+		l.OwnerID,
+		createdAt,
+		expiresAt,
+	).Scan(
+		&id,
+		&created,
+	)
+
+	if err != nil {
+
+		var pgErr *pgconn.PgError
+
+		if errors.As(err, &pgErr) &&
+			pgErr.Code == "23505" &&
+			pgErr.ConstraintName == "links_code_key" {
+			return link.Link{}, fmt.Errorf(
+				"postgres: create link: %w", link.ErrAliasTaken,
+			)
+		}
+
+		return link.Link{}, fmt.Errorf("postgres: create link error: %w", err)
+	}
+
+	l.ID = uint64(id)
+	l.CreatedAt = created.UTC()
+
+	if !l.ExpiresAt.IsZero() {
+		l.ExpiresAt = l.ExpiresAt.UTC()
+	}
+
+	return l, nil
+}
+
+func (s *LinkStore) ListByOwner(ctx context.Context, ownerID string, page link.Page) ([]link.Link, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("postgres: listByOwner: %w", err)
+	}
+
+	page = page.Normalize()
+
+	afterID, err := page.AfterID()
+	if err != nil {
+		return nil, err
+	}
+
+	if afterID > math.MaxInt64 {
+		return nil, nil
+	}
+
+	rows, err := s.pool.Query(
+		ctx,
+		listByOwnerQuery,
+		ownerID,
+		int64(afterID),
+		page.Limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: listByOwner: %w", err)
+	}
+	defer rows.Close()
+
+	var links []link.Link
+	for rows.Next() {
+		var l link.Link
+		var id int64
+		var expiresAt pgtype.Timestamptz
+
+		err := rows.Scan(
+			&id,
+			&l.Code,
+			&l.Target,
+			&l.OwnerID,
+			&l.CreatedAt,
+			&expiresAt,
+		)
+
+		if err != nil {
+			return nil, fmt.Errorf("postgres: listByOwner: %w", err)
+		}
+
+		l.ID = uint64(id)
+		l.CreatedAt = l.CreatedAt.UTC()
+
+		if expiresAt.Valid {
+			l.ExpiresAt = expiresAt.Time.UTC()
+		}
+
+		links = append(links, l)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgres: listByOwner: %w", err)
+	}
+
+	return links, nil
 }
 
 type UserStore struct {
