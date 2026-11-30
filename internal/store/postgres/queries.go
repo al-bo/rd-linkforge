@@ -26,4 +26,16 @@ const (
 		ORDER BY id ASC
 		LIMIT $3
 	`
+
+	userByEmailQuery = `
+		SELECT id::text, email, password_hash, created_at
+		FROM users
+		WHERE lower(email) = lower($1)
+	`
+
+	createUserQuery = `
+		INSERT INTO users(email, password_hash)
+		VALUES ($1, $2)
+		RETURNING id::text, created_at
+	`
 )

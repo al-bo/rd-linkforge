@@ -34,6 +34,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
+// LinkStore stores links in PostgreSQL and is safe for concurrent use.
 type LinkStore struct {
 	pool *pgxpool.Pool
 }
@@ -219,6 +220,7 @@ func (s *LinkStore) ListByOwner(ctx context.Context, ownerID string, page link.P
 	return links, nil
 }
 
+// UserStore stores users in PostgreSQL and is safe for concurrent use.
 type UserStore struct {
 	pool *pgxpool.Pool
 }
@@ -227,4 +229,71 @@ func NewUserStore(pool *pgxpool.Pool) *UserStore {
 	return &UserStore{
 		pool: pool,
 	}
+}
+
+func (s *UserStore) Create(ctx context.Context, u auth.User) (auth.User, error) {
+	if err := ctx.Err(); err != nil {
+		return auth.User{}, fmt.Errorf("postgres: create user: %w", err)
+	}
+
+	var id string
+	var created time.Time
+
+	err := s.pool.QueryRow(
+		ctx,
+		createUserQuery,
+		u.Email,
+		u.PasswordHash,
+	).Scan(
+		&id,
+		&created,
+	)
+
+	if err != nil {
+
+		var pgErr *pgconn.PgError
+
+		if errors.As(err, &pgErr) &&
+			pgErr.Code == "23505" &&
+			pgErr.ConstraintName == "users_email_key" {
+			return auth.User{}, fmt.Errorf(
+				"postgres: user create: %w", auth.ErrEmailTaken,
+			)
+		}
+
+		return auth.User{}, fmt.Errorf("postgres: user create error: %w", err)
+	}
+
+	u.ID = id
+	u.CreatedAt = created.UTC()
+
+	return u, nil
+}
+
+func (s *UserStore) ByEmail(ctx context.Context, email string) (auth.User, error) {
+	if err := ctx.Err(); err != nil {
+		return auth.User{}, fmt.Errorf("postgres: user by email: %w", err)
+	}
+	var u auth.User
+
+	err := s.pool.QueryRow(
+		ctx,
+		userByEmailQuery,
+		email,
+	).Scan(
+		&u.ID,
+		&u.Email,
+		&u.PasswordHash,
+		&u.CreatedAt,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return auth.User{}, fmt.Errorf("postgres: users byEmail error: %w", auth.ErrUserNotFound)
+	} else if err != nil {
+		return auth.User{}, fmt.Errorf("postgres: users byEmail error: %w", err)
+	}
+
+	u.CreatedAt = u.CreatedAt.UTC()
+
+	return u, nil
 }
