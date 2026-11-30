@@ -83,7 +83,7 @@ func NewServer(addr string, r Resolver, opts ...Option) *Server {
 		idleTimeout: defaultIdleTimeout,
 		addr:        addr,
 		resolver:    r,
-		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:      slog.New(slog.DiscardHandler),
 		conns:       make(map[net.Conn]struct{}),
 		done:        make(chan struct{}),
 	}
@@ -102,7 +102,6 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.started || s.closed {
 		return ErrStarted
 	}
-	s.started = true
 
 	lc := net.ListenConfig{
 		KeepAlive: keepAlivePeriod,
@@ -113,6 +112,7 @@ func (s *Server) Start(ctx context.Context) error {
 		return fmt.Errorf("tcp: listen %q: %w", s.addr, err)
 	}
 
+	s.started = true
 	s.listener = listener
 
 	resolveCtx, cancel := context.WithCancel(ctx)
@@ -273,6 +273,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 
 	s.mu.Unlock()
+
+	select {
+	case <-s.done:
+		s.cancel()
+		return nil
+	default:
+	}
 
 	select {
 	case <-s.done:

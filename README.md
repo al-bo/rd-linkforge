@@ -116,9 +116,9 @@ LF_JWT_SECRET=0123456789abcdef0123456789abcdef \
 go run ./cmd/linkforged -db links.jsonl
 ```
 
-In another terminal, run `go run ./cmd/linkctl resolve 000001`. Use `-addr HOST:PORT` before the code to select another server; the default is `127.0.0.1:7070`. A successful lookup prints only the target URL to stdout and exits 0. An unknown or expired code prints `resolver answered: ERR not_found` to stderr and exits 1; invalid arguments exit 2. The whole client command has a five-second timeout, and cancellation interrupts blocked network I/O.
+In another terminal, run `go run ./cmd/linkctl resolve 000001`. Use `-addr HOST:PORT` before the code to select another server; the default is `127.0.0.1:7070`. A successful lookup prints only the target URL to stdout and exits 0. An unknown or expired code prints `resolver answered: ERR not_found` to stderr and exits 1; invalid arguments exit 2. The whole client command has a five-second timeout, and cancellation interrupts blocked network I/O. Responses are limited to 4,096 bytes including the newline; oversized or incomplete responses exit 1 without printing a target.
 
-The daemon writes JSON logs to stderr. Ctrl+C or SIGTERM starts shutdown with a separate 15-second timeout; success logs `resolver stopped` and exits 0.
+The daemon writes JSON logs to stderr. Ctrl+C or SIGTERM starts shutdown with a separate 15-second timeout. Active requests keep their context until they finish or this deadline expires; success logs `resolver stopped` and exits 0.
 
 ## TCP resolver and Docker
 
@@ -132,7 +132,7 @@ Requests and replies end in `\n`; `\r\n` is accepted, command names are case-sen
 
 Invalid commands return `ERR bad_request` and keep the connection open; unexpected resolver errors return `ERR internal`. Requests exceeding 4,096 bytes including the newline return `ERR line_too_long` and close the connection.
 
-The Dockerfile builds with Go 1.25, `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"`. The final `scratch` image contains only the binary, runs as UID/GID `65532:65532`, exposes port 7070, and uses exec-form `ENTRYPOINT ["/linkforged"]`. `.dockerignore` excludes Git metadata, local credentials, and database files; mount a readable JSON Lines database at runtime.
+The Dockerfile builds with Go 1.25, `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"`. The final `gcr.io/distroless/static-debian13:nonroot` image includes CA certificates and time zone data, runs as UID/GID `65532:65532`, exposes port 7070, and uses exec-form `ENTRYPOINT ["/linkforged"]`. `.dockerignore` excludes Git metadata, local credentials, and database files; mount a readable JSON Lines database at runtime.
 
 ```bash
 go run ./cmd/linkctl import -in urls.txt -db links.jsonl
@@ -142,15 +142,15 @@ docker run -d --name linkforged -p 7070:7070 -v "$PWD/links.jsonl:/data/links.js
   -e LF_JWT_SECRET=0123456789abcdef0123456789abcdef \
   linkforged -db /data/links.jsonl
 go run ./cmd/linkctl resolve 000001
-docker stop linkforged
+docker stop --time 20 linkforged
 docker logs linkforged
 docker inspect -f '{{.State.ExitCode}}' linkforged
 docker rm linkforged
 ```
 
-`docker stop` sends SIGTERM to the service. Shutdown stops accepting connections, wakes idle readers, and lets commands already in progress respond before closing their connections. Verify that the container stops well before Docker's default ten-second grace period, logs `resolver stopped`, and exits 0.
+`docker stop` sends SIGTERM to the service. Shutdown stops accepting connections, wakes idle readers, and lets commands already in progress respond before closing their connections. `--time 20` gives the service its full 15-second shutdown window before Docker can force termination. A successful shutdown logs `resolver stopped` and exits 0.
 
-Validated on 2026-11-26 with Docker Desktop on `linux/arm64`: `linkforged:latest` is 3.97 MB and runs as `65532:65532`. TCP and `linkctl resolve` requests through the published port passed; `docker stop` closed an idle connection in 0.14 seconds, logged `resolver stopped`, and returned container exit code 0. Size and stop time can vary between builds and machines.
+Validated on 2026-11-30 with Docker Desktop on `linux/arm64`: the Distroless image is 5.19 MB and runs as `65532:65532`. CA certificates and time zone data are present. TCP and `linkctl resolve` requests through the published port passed; `docker stop --time 20` closed an idle connection in 0.18 seconds, logged `resolver stopped`, and returned container exit code 0. Size and stop time can vary between builds and machines.
 
 ## Private images in GitHub Container Registry
 
@@ -239,7 +239,7 @@ make bench
 make tidy
 ```
 
-Linting uses [golangci-lint](https://golangci-lint.run) (`brew install golangci-lint`).
+Linting uses [golangci-lint](https://golangci-lint.run) (`brew install golangci-lint`). CI pins version `v2.15.0` for both modules; use the same version locally for consistent results.
 
 ## Complexity
 

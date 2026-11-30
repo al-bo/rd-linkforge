@@ -117,7 +117,7 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		tcp.WithLogger(logger),
 	)
 
-	startErr := srv.Start(ctx)
+	startErr := srv.Start(context.Background())
 
 	if startErr != nil {
 		logger.ErrorContext(ctx, "start resolver:", slog.Any("error", startErr))

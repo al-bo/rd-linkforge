@@ -15,6 +15,7 @@ import (
 
 const resolveTimeout = 5 * time.Second
 const defaultResolverAddr = "127.0.0.1:7070"
+const maxResolverResponseSize = 4096
 
 func runResolve(ctx context.Context, args []string, logger *slog.Logger, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("resolve", flag.ContinueOnError)
@@ -65,7 +66,12 @@ func runResolve(ctx context.Context, args []string, logger *slog.Logger, stdout,
 		return 1
 	}
 
-	line, err := bufio.NewReader(conn).ReadString('\n')
+	// One extra byte distinguishes an oversized response from an exact-limit line.
+	line, err := bufio.NewReader(io.LimitReader(conn, maxResolverResponseSize+1)).ReadString('\n')
+	if len(line) > maxResolverResponseSize {
+		logger.ErrorContext(ctx, "resolver response exceeds size limit", slog.Int("max_bytes", maxResolverResponseSize))
+		return 1
+	}
 	if err != nil {
 		logger.ErrorContext(ctx, "read resolver response failed", slog.Any("error", err))
 		return 1

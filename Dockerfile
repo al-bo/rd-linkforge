@@ -9,7 +9,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" \
     -o /out/linkforged ./cmd/linkforged
 
-FROM scratch
+FROM gcr.io/distroless/static-debian13:nonroot
 
 COPY --from=build /out/linkforged /linkforged
 USER 65532:65532
