@@ -3,7 +3,7 @@ package main
 
 import (
 	"context"
-	"flag"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,11 +15,12 @@ import (
 
 	"github.com/al-bo/rd-linkforge/internal/config"
 	"github.com/al-bo/rd-linkforge/internal/link"
-	"github.com/al-bo/rd-linkforge/internal/linkio"
-	"github.com/al-bo/rd-linkforge/internal/store"
+	"github.com/al-bo/rd-linkforge/internal/store/postgres"
 	"github.com/al-bo/rd-linkforge/internal/transport"
 	"github.com/al-bo/rd-linkforge/internal/transport/tcp"
 	"github.com/al-bo/rd-linkforge/pkg/cache"
+	"github.com/al-bo/rd-linkforge/pkg/shortid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // EnvLoader reads configuration values. Each run calls it synchronously;
@@ -53,27 +54,8 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 	h := slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level})
 	logger := slog.New(h)
 
-	flags := flag.NewFlagSet("linkforged", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	dbPath := flags.String("db", "", "Path to database (required)")
-	flags.Usage = func() {
-		if _, err := fmt.Fprintf(stderr, "Usage: linkforged -db FILE\n\n"); err != nil {
-			logger.ErrorContext(ctx, "write usage failed", slog.Any("error", err))
-		}
-		flags.PrintDefaults()
-	}
-
-	if err := flags.Parse(args); err != nil {
-		return 2
-	}
-	if *dbPath == "" {
-		logger.ErrorContext(ctx, "flag -db is required")
-		flags.Usage()
-		return 2
-	}
-	if flags.NArg() != 0 {
-		logger.ErrorContext(ctx, "linkforged does not accept positional arguments")
-		flags.Usage()
+	if len(args) > 0 {
+		logger.ErrorContext(ctx, "linkforged does not accept arguments")
 		return 2
 	}
 
@@ -85,22 +67,25 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		return 1
 	}
 
-	db, err := linkio.LoadFile(*dbPath)
-
+	pool, err := pgxpool.New(ctx, cfg.PGDSN)
 	if err != nil {
-		logger.ErrorContext(ctx, "load database:", slog.Any("error", err))
+		logger.ErrorContext(ctx, "connect to postgres: invalid connection configuration")
+		return 1
+	}
+	defer pool.Close()
+
+	pingErr := pool.Ping(ctx)
+
+	if pingErr != nil {
+		logger.ErrorContext(ctx, "connect to postgres:", slog.Any("error", pingErr))
 		return 1
 	}
 
-	logger.DebugContext(ctx, "database loaded", slog.Int("count", len(db)))
-	logger.InfoContext(ctx, "configuration loaded", slog.Any("config", cfg))
+	migrateErr := postgres.Migrate(ctx, pool)
 
-	st := store.New()
-	for _, stored := range db {
-		if _, err := st.Create(ctx, stored); err != nil {
-			logger.ErrorContext(ctx, "restore link:", slog.Uint64("id", stored.ID), slog.String("code", stored.Code), slog.Any("error", err))
-			return 1
-		}
+	if migrateErr != nil {
+		logger.ErrorContext(ctx, "migrate:", slog.Any("error", migrateErr))
+		return 1
 	}
 
 	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize)
@@ -110,7 +95,12 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		return 1
 	}
 
-	service := link.NewService(st, link.WithCache(lru))
+	service := link.NewService(
+		postgres.NewLinkStore(pool),
+		link.WithCache(lru),
+		link.WithCodeGenerator(shortid.NewCodeGenerator(rand.Reader)),
+	)
+
 	var srv transport.Server = tcp.NewServer(
 		cfg.TCPAddr,
 		service,
@@ -126,7 +116,6 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 
 	logger.Info("resolver started",
 		"addr", srv.Addr(),
-		"links", len(db),
 	)
 
 	<-ctx.Done()

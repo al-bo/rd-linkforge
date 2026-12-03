@@ -3,6 +3,7 @@ package shortid
 import (
 	"fmt"
 	"io"
+	"sync"
 )
 
 const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -10,10 +11,11 @@ const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 var _ Generator = (*CodeGenerator)(nil)
 
 // CodeGenerator generates six-character base62 codes.
-// It is not safe for concurrent use.
+// It is safe for concurrent use and must not be copied after first use.
 type CodeGenerator struct {
 	random  io.Reader
 	counter uint16
+	mu      sync.Mutex
 }
 
 func encodeCode(value uint64) string {
@@ -35,7 +37,11 @@ func NewCodeGenerator(random io.Reader) *CodeGenerator {
 
 // Next consumes three random bytes and returns a six-character base62 code.
 // A read error is wrapped and leaves the counter unchanged.
+// safe for concurrent use
 func (c *CodeGenerator) Next() (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	var buf [3]byte
 
 	if _, err := io.ReadFull(c.random, buf[:]); err != nil {

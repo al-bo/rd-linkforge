@@ -2,16 +2,18 @@
 
 A URL shortener with planned real-time click analytics, built incrementally as the course project for **Golang for developers**.
 
-The design is specified in the project TDD. The repository contains a TCP resolver, an operator CLI, the domain service and in-memory storage, alongside contracts for later milestones.
+The design is specified in the project TDD. The repository contains a TCP resolver, an operator CLI, the domain service, PostgreSQL and MongoDB adapters, and reusable libraries, alongside contracts for later milestones.
 
 ## Current state
 
-Homework 6 exposes the service over TCP. `linkforged` loads a JSON Lines database, resolves codes through a concurrent LRU cache, and shuts down on Ctrl+C or SIGTERM. A multi-stage Docker build packages the static service binary in a minimal non-root image.
+Homework 7 persists links and users in PostgreSQL and provides a MongoDB store for click events. `linkforged` connects to PostgreSQL, checks the connection, applies the embedded SQL schema, and resolves codes through a concurrent LRU cache. Docker Compose starts both databases and the TCP service; Ctrl+C or SIGTERM shuts the service down and closes its connection pool.
 
 - `internal/base62` provides encoding, recursive encoding, padding, and decoding with overflow checks.
 - `link.Service` implements `Shortener`: it creates links with generated codes or custom aliases, resolves links while checking expiry, lists an owner's links with cursor pagination, and checks ownership before deletion.
-- `store.Store` implements `link.Store` using maps indexed by ID and code. It rejects duplicate IDs and codes and returns lists ordered by ID.
-- The service owns the ID counter and retries generated-code collisions up to three attempts. `WithClock` supplies a controllable clock for tests.
+- `store.Store` implements `link.Store` using maps indexed by ID and code. The file-based CLI continues to use it for import and export.
+- `postgres.LinkStore` and `postgres.UserStore` implement the consumer-owned persistence interfaces using `pgxpool`, parameterized SQL, and database-assigned IDs.
+- `mongodb.ClickStore` writes click batches with one `InsertMany` and reads sorted, half-open time windows through a BSON document type.
+- With `WithCodeGenerator`, the service obtains codes from the generator, passes ID zero to the store, and returns the store's assigned ID. It retries generated-code collisions up to three attempts; explicit aliases bypass the generator and are never retried. Without the option, the original ID-counter behavior remains. `WithClock` supplies a controllable clock for tests.
 - Sentinel errors and `AliasError` support inspection with `errors.Is` and `errors.As`.
 - `internal/config` loads and validates environment variables, joins configuration errors, and redacts credentials in structured logs.
 - `internal/linkio` reads and writes JSON Lines and exports CSV with UTC timestamps and proper quoting.
@@ -20,12 +22,12 @@ Homework 6 exposes the service over TCP. `linkforged` loads a JSON Lines databas
 - `cache.LRU[K,V]` combines a map with `container/list` to keep a bounded cache in most-to-least-recently-used order.
 - `trie.Trie` indexes words by byte and returns prefix matches in ascending byte order, with an optional result limit.
 - `topk.TopK` uses `container/heap` to retain the highest counts, breaking ties by the smaller key. Duplicate keys remain separate entries.
-- `shortid.CodeGenerator` combines 19 random bits from an injected reader with a 16-bit counter to produce six-character base62 codes. The service still generates its codes from IDs.
+- `shortid.CodeGenerator` combines 19 random bits from an injected reader with a 16-bit counter to produce six-character base62 codes. The daemon configures it with `crypto/rand.Reader` and passes it to the service.
 - `link.WithCache` accepts the consumer-owned `link.Cache` interface. `Resolve` checks context first, uses cache hits without reading the store, and checks expiry in both cases. Cache misses are filled only after a successful, unexpired store result, so expired links cannot evict valid cached entries. Successful deletion invalidates the cache; `Shorten` and `List` leave it alone. The service also works without a cache.
 
-Tests cover the TCP protocol and shutdown, both commands, the click pipeline, data structures, cache integration, and earlier homework regressions. See [Validation](#validation), [Complexity](#complexity), and [Benchmarks](#benchmarks).
+Tests cover real database operations, concurrent code generation, the TCP protocol and shutdown, both commands, the click pipeline, data structures, cache integration, and earlier homework regressions. See [Validation](#validation), [Complexity](#complexity), and [Benchmarks](#benchmarks).
 
-The original interfaces and `Noop*` implementations remain in place. The server loads its database once at startup and does not modify it; restart it to load changes made by `linkctl import`. HTTP, database adapters, and connecting the click pipeline to redirects belong to later milestones.
+The original interfaces and `Noop*` implementations remain in place. The TCP daemon resolves links from PostgreSQL on cache misses. HTTP and connecting the click pipeline to MongoDB arrive in Homework 8; registration and authentication belong to the final project. The `linkctl import` and `export` commands continue to operate on JSON Lines files independently of the daemon's PostgreSQL data.
 
 ## Concurrency
 
@@ -37,21 +39,37 @@ The original interfaces and `Noop*` implementations remain in place. The server 
 - If its context expires, `Shutdown` cancels the pipeline's write context; repeated calls wait for the same worker completion.
 - Close `Counters` after the pipeline finishes; `Close` signals the owner goroutine and waits for it to exit.
 - `LRU` protects its map and list with one `sync.Mutex` in every method, including `Get`, `Len`, and `Keys`.
-- `Service.Resolve` may run concurrently when the store, cache, and clock support concurrent access and no caller uses `Shorten` or `Delete`. The daemon only reads the store after startup and uses the synchronized LRU.
-- `Store.ByCode` and other reads may run concurrently while no caller uses `Create` or `Delete`; the store itself has no locks.
+- `Service.Resolve`, `List`, and `Delete` support concurrent calls when the store, cache, and clock do. `Shorten` also supports concurrent calls when a concurrency-safe generator is configured; calls without that option must be serialized because they share the original ID counter.
+- `shortid.CodeGenerator.Next` holds one mutex while reading random bytes and updating its counter. A generator must not be copied after first use.
+- The PostgreSQL stores and MongoDB click store support concurrent use through their drivers. The original in-memory `store.Store` has no locks; its reads are safe together only while no caller mutates it.
 - The TCP server protects its connection set, closed flag, and read-deadline changes with one mutex. This prevents an idle connection from overwriting the wakeup deadline set by `Shutdown`.
 - TCP shutdown closes the listener, wakes idle connections, and waits for active commands to respond. When its deadline expires, it closes remaining connections and cancels their resolver context.
 
+## Databases
+
+PostgreSQL keeps links and users durable and enforces their uniqueness; MongoDB stores append-only click events, with a `(code, ts)` index for time-window queries and a 90-day TTL index on `ts` for retention.
+
+- `users`: UUID primary key; unique `users_email_key` on `lower(email)` makes email identity case-insensitive.
+- `links`: bigserial primary key; unique `code`; `links_owner_id_id_idx` on `(owner_id, id)` supports ordered cursor pagination.
+
+```bash
+docker compose up -d --wait postgres mongo
+export LF_TEST_PG_DSN=postgres://postgres:linkforge@localhost:5432/linkforge
+export LF_TEST_MONGO_URI=mongodb://localhost:27017
+make test
+docker compose up -d --build --wait
+```
+
 ## Environment configuration
 
-`linkforged` and `linkctl config` validate configuration from the environment. Values are trimmed; unset, empty, and whitespace-only variables use the defaults below. Required values have no default. The daemon still requires database credentials and a JWT secret, even though it does not use them to connect to a database or issue tokens yet.
+`linkforged` and `linkctl config` validate configuration from the environment. Values are trimmed; unset, empty, and whitespace-only variables use the defaults below. Required values have no default. The daemon uses `LF_PG_DSN` for PostgreSQL; `LF_MONGO_URI` and `LF_JWT_SECRET` remain required for later milestones, but the daemon does not connect to MongoDB or issue tokens yet.
 
 | Variable | Default | Validation |
 |---|---|---|
 | `LF_HTTP_ADDR` | `:8080` | `host:port`; numeric port from 1 to 65535 |
 | `LF_ADMIN_ADDR` | `127.0.0.1:6060` | `host:port`; numeric port from 1 to 65535 |
 | `LF_TCP_ADDR` | `:7070` | `host:port`; numeric port from 1 to 65535 |
-| `LF_PG_DSN` | Required | Nonempty; no connection or DSN parsing |
+| `LF_PG_DSN` | Required | Nonempty in config; the daemon then parses it and checks the connection |
 | `LF_MONGO_URI` | Required | Nonempty; no connection or URI parsing |
 | `LF_JWT_SECRET` | Required | At least 32 bytes after trimming |
 | `LF_CACHE_SIZE` | `100000` | Positive integer |
@@ -87,7 +105,7 @@ imported: 2
 skipped: 0
 ```
 
-`links.jsonl` is the database: a plain file with one JSON-encoded `link.Link` per line. Import loads existing links, assigns new IDs after the current maximum, and saves the complete list. A missing database file starts an empty database. Imported links belong to owner `cli`.
+`links.jsonl` is the CLI's file storage: one JSON-encoded `link.Link` per line. Import loads existing links, assigns new IDs after the current maximum, and saves the complete list. A missing database file starts an empty database. Imported links belong to owner `cli`. To seed links for the TCP daemon, insert them into PostgreSQL as shown below.
 
 Export writes CSV to stdout by default. To write a file instead:
 
@@ -108,15 +126,27 @@ go run -ldflags '-X main.version=1.0.0' ./cmd/linkctl version
 
 ## Running the resolver locally
 
-Create `links.jsonl` with the import example above, then start the server:
+Start the databases, then run the daemon in your terminal. Use this local daemon or the Compose app in the next section; both use port 7070 by default.
 
 ```bash
-LF_PG_DSN=unused LF_MONGO_URI=unused \
-LF_JWT_SECRET=0123456789abcdef0123456789abcdef \
-go run ./cmd/linkforged -db links.jsonl
+docker compose up -d --wait postgres mongo
+export LF_PG_DSN=postgres://postgres:linkforge@localhost:5432/linkforge
+export LF_MONGO_URI=mongodb://localhost:27017
+export LF_JWT_SECRET=0123456789abcdef0123456789abcdef
+go run ./cmd/linkforged
 ```
 
-In another terminal, run `go run ./cmd/linkctl resolve 000001`. Use `-addr HOST:PORT` before the code to select another server; the default is `127.0.0.1:7070`. A successful lookup prints only the target URL to stdout and exits 0. An unknown or expired code prints `resolver answered: ERR not_found` to stderr and exits 1; invalid arguments exit 2. The whole client command has a five-second timeout, and cancellation interrupts blocked network I/O. Responses are limited to 4,096 bytes including the newline; oversized or incomplete responses exit 1 without printing a target.
+After the daemon logs `resolver started`, insert a demonstration link and resolve it from another terminal:
+
+```bash
+docker compose exec postgres psql -U postgres -d linkforge -c \
+  "INSERT INTO links (code, target_url, owner_id) VALUES ('hello1', 'https://go.dev', 'u1') ON CONFLICT (code) DO NOTHING;"
+go run ./cmd/linkctl resolve hello1
+```
+
+The lookup prints `https://go.dev`. Use `-addr HOST:PORT` before the code to select another server; the default is `127.0.0.1:7070`. A successful lookup prints only the target URL to stdout and exits 0. An unknown or expired code prints `resolver answered: ERR not_found` to stderr and exits 1; invalid arguments exit 2. The whole client command has a five-second timeout, and cancellation interrupts blocked network I/O. Responses are limited to 4,096 bytes including the newline; oversized or incomplete responses exit 1 without printing a target.
+
+`linkforged` accepts no arguments: passing `-db` or any other argument exits 2. Invalid configuration, a failed PostgreSQL connection, or a failed migration exits 1. Connection and migration errors use the prefixes `connect to postgres:` and `migrate:`; DSNs and passwords are omitted from logs.
 
 The daemon writes JSON logs to stderr. Ctrl+C or SIGTERM starts shutdown with a separate 15-second timeout. Active requests keep their context until they finish or this deadline expires; success logs `resolver stopped` and exits 0.
 
@@ -132,25 +162,27 @@ Requests and replies end in `\n`; `\r\n` is accepted, command names are case-sen
 
 Invalid commands return `ERR bad_request` and keep the connection open; unexpected resolver errors return `ERR internal`. Requests exceeding 4,096 bytes including the newline return `ERR line_too_long` and close the connection.
 
-The Dockerfile builds with Go 1.25, `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"`. The final `gcr.io/distroless/static-debian13:nonroot` image includes CA certificates and time zone data, runs as UID/GID `65532:65532`, exposes port 7070, and uses exec-form `ENTRYPOINT ["/linkforged"]`. `.dockerignore` excludes Git metadata, local credentials, and database files; mount a readable JSON Lines database at runtime.
+The Dockerfile builds with Go 1.25, `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"`. The final `gcr.io/distroless/static-debian13:nonroot` image includes CA certificates and time zone data, runs as UID/GID `65532:65532`, exposes port 7070, and uses exec-form `ENTRYPOINT ["/linkforged"]`. `.dockerignore` excludes Git metadata, local credentials, and database files.
+
+Compose waits for the PostgreSQL and MongoDB health checks before starting the app. Within its network, the databases are reached by the service names `postgres` and `mongo`. The app applies its PostgreSQL schema on startup and uses `crypto/rand.Reader` for code generation.
 
 ```bash
-go run ./cmd/linkctl import -in urls.txt -db links.jsonl
-docker build -t linkforged .
-docker run -d --name linkforged -p 7070:7070 -v "$PWD/links.jsonl:/data/links.jsonl:ro" \
-  -e LF_PG_DSN=unused -e LF_MONGO_URI=unused \
-  -e LF_JWT_SECRET=0123456789abcdef0123456789abcdef \
-  linkforged -db /data/links.jsonl
-go run ./cmd/linkctl resolve 000001
-docker stop --time 20 linkforged
-docker logs linkforged
-docker inspect -f '{{.State.ExitCode}}' linkforged
-docker rm linkforged
+docker compose up -d --build --wait
+docker compose logs app
+docker compose exec postgres psql -U postgres -d linkforge -c \
+  "INSERT INTO links (code, target_url, owner_id) VALUES ('hello1', 'https://go.dev', 'u1') ON CONFLICT (code) DO NOTHING;"
+go run ./cmd/linkctl resolve hello1
+docker compose restart app
+go run ./cmd/linkctl resolve hello1
+docker compose stop app
+docker compose logs app
+docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -a -q app)"
+docker compose down -v
 ```
 
-`docker stop` sends SIGTERM to the service. Shutdown stops accepting connections, wakes idle readers, and lets commands already in progress respond before closing their connections. `--time 20` gives the service its full 15-second shutdown window before Docker can force termination. A successful shutdown logs `resolver stopped` and exits 0.
+Both lookups should return `https://go.dev`: restarting the app preserves the PostgreSQL row. `docker compose stop app` sends SIGTERM; the service stops accepting connections, wakes idle readers, and lets active commands finish before closing its pool. A successful shutdown logs `resolver stopped` and exits 0. `docker compose down -v` removes the local demo containers and database volumes.
 
-Validated on 2026-11-30 with Docker Desktop on `linux/arm64`: the Distroless image is 5.19 MB and runs as `65532:65532`. CA certificates and time zone data are present. TCP and `linkctl resolve` requests through the published port passed; `docker stop --time 20` closed an idle connection in 0.18 seconds, logged `resolver stopped`, and returned container exit code 0. Size and stop time can vary between builds and machines.
+Validated on 2026-12-02 with Docker Desktop on `linux/arm64`: both modules built with Go 1.25.14, all three Compose services started, and `linkctl resolve hello1` returned the same target before and after an app restart. Stopping the app took about 0.34 seconds, logged `resolver stopped`, and returned exit code 0. Verification used a separate Compose project with dynamically assigned loopback ports; the checked-in Compose file uses ports 5432, 27017, and 7070.
 
 ## Private images in GitHub Container Registry
 
@@ -167,7 +199,7 @@ printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u al-bo --password-stdin
 docker pull ghcr.io/al-bo/linkforged:latest
 ```
 
-Use this registry image name in place of `linkforged` in the `docker run` example above. If the package already exists but belongs to a different repository, grant this repository access under the package's **Manage Actions access** settings before publishing.
+The published image uses the same environment variables and TCP port as the Compose app service. If the package already exists but belongs to a different repository, grant this repository access under the package's **Manage Actions access** settings before publishing.
 
 ## Layout
 
@@ -177,12 +209,13 @@ cmd/
   linkforged/               TCP service, JSON logs, signal handling
 
 Dockerfile                  multi-stage non-root service image
+compose.yaml                PostgreSQL, MongoDB, and the TCP service
 .dockerignore               exclude Git metadata, credentials, local data
 
 pkg/                        reusable libraries — a separate Go module
   shortid/  Codec           base62 codec contract (placeholder)        M1
             Generator       code generator contract                    M4
-            CodeGenerator   random bits + counter, six base62 chars    M4
+            CodeGenerator   mutex, random bits + counter, base62       M4 / M7
   cache/    Cache[K,V]       cache contract                             M4
             LRU[K,V]        bounded map + doubly linked list           M4
   trie/     Trie            byte-based prefix index                    M4
@@ -192,15 +225,19 @@ internal/                   application code
   base62/                   base62 codec and recursive encoder         M1 / M2
   link/     Store           link persistence, declared by its consumer M1 / M7
             Shortener       the domain service behind every transport  M2
-            Service         Shortener with optional WithCache          M2 / M4
+            Service         optional cache and code generator          M2 / M4 / M7
             Cache           lookup cache, declared by its consumer     M4
+            CodeGenerator   short code source, declared by consumer    M7
   store/    Store           in-memory link storage                     M1 / M2
+  store/postgres/           LinkStore, UserStore, embedded schema.sql  M7
+  store/mongodb/            ClickStore, BSON documents, TTL index      M7
   click/    Ingester        non-blocking submission from the hot path  M5
             Store           append-only raw event persistence          M7
             Aggregator      time series and top-N queries              M5
             Publisher       fan-out to live WebSocket subscribers      M9
   auth/     Issuer          access token minting                       M9
             Verifier        token validation for middleware            M9
+            User            account model with database-assigned UUID  M7
             UserStore       account persistence                        M7
   transport/Server          uniform listener lifecycle                 M6 / M8
   transport/tcp/            TCP resolver and graceful shutdown         M6
@@ -216,7 +253,7 @@ The `pkg/` tree is a second module so that reusable libraries stay free of any d
 These hold for every milestone.
 
 1. **Interfaces are declared by the consumer.** `link.Store` lives in `internal/link` because the shortener is what needs it — not beside any implementation. Constructors return concrete types.
-2. **The dependency arrow points inwards.** `internal/link` and `internal/click` may not import a transport or a storage package.
+2. **The dependency arrow points inwards.** `internal/link`, `internal/auth`, and `internal/click` may not import drivers or storage implementations. Domain packages do not import transports.
 3. **Analytics never blocks a redirect.** `Ingester.Submit` drops events under saturation rather than applying backpressure.
 4. **Every listener shares one lifecycle contract**, which is what makes a single coordinated graceful shutdown possible.
 
@@ -236,8 +273,9 @@ make build
 make test
 make cover
 make bench
-make tidy
 ```
+
+For Homework 7, keep the Go directives in `go.mod`, `go.work`, and `pkg/go.mod` at 1.25. The PostgreSQL and MongoDB drivers belong only to the root module; `pkg` remains standard-library-only. Do not run `go mod tidy` or `make tidy` for this homework: imports of the sibling `pkg` module are resolved through `go.work`.
 
 Linting uses [golangci-lint](https://golangci-lint.run) (`brew install golangci-lint`). CI pins version `v2.15.0` for both modules; use the same version locally for consistent results.
 
@@ -302,27 +340,35 @@ The LRU hit performs no allocations. With a shared traversal buffer, the trie no
 
 ## Validation
 
-Run the Homework 6 checks and earlier regressions from the repository root:
+Run the Homework 7 checks and earlier regressions from the repository root. Use disposable local databases: the supplied PostgreSQL store tests truncate `links` and `users` and reset their IDs.
 
 ```bash
+docker compose up -d --wait postgres mongo
+export LF_TEST_PG_DSN=postgres://postgres:linkforge@localhost:5432/linkforge
+export LF_TEST_MONGO_URI=mongodb://localhost:27017
 make check build
 gofmt -l .
-go test -race -count=5 ./cmd/linkforged ./cmd/linkctl ./internal/transport/tcp
-go test -cover ./...
-(cd pkg && go test -cover ./...)
+go test -race -cover ./...
+(cd pkg && go test -race -cover ./...)
+go test -v ./internal/store/... | grep -c SKIP
+env -u LF_TEST_PG_DSN -u LF_TEST_MONGO_URI go test -race ./...
 ```
 
-`make check build` runs vet, lint, tests with the race detector, and builds in both modules. `gofmt -l .` should produce no output. The root module's `go test ./...` and `make cover` do not include the nested `pkg` module, so its coverage must be checked separately.
+`make check build` runs vet, lint, tests with the race detector, and builds in both modules. `gofmt -l .` should produce no output. With both test variables set, the store skip count should be zero. Without those variables, database tests call `t.Skip` and the remaining tests still pass; CI uses this mode. The root module's `go test ./...` and `make cover` do not include the nested `pkg` module, so its coverage must be checked separately.
 
-Homework 6 coverage measured on 2026-11-26 with Go 1.26.1 using `go test -race -coverprofile=coverage.out ./...`:
+Coverage measured on 2026-12-02 with Go 1.27.2 using `go test -race -count=1 -coverprofile=coverage.out ./...` against PostgreSQL 16 and MongoDB 7. All tests passed with no skips; the table includes the Homework 7 thresholds and the retained TCP/client thresholds:
 
 | Package | Minimum | Measured |
 |---|---:|---:|
-| `internal/transport/tcp` | 80% | 90.8% |
-| `cmd/linkforged` | 70% | 86.6% |
-| `cmd/linkctl` | 70% | 91.2% |
+| `internal/store/postgres` | 80% | 87.9% |
+| `internal/store/mongodb` | 80% | 86.5% |
+| `cmd/linkforged` | 60% | 82.5% |
+| `internal/transport/tcp` | 80% | 91.1% |
+| `cmd/linkctl` | 70% | 90.4% |
 
-The daemon tests cover usage and configuration errors, missing or malformed databases, duplicate codes, occupied ports, credential redaction, and a complete lifecycle with eight concurrent clients. Startup is synchronized through a concurrency-safe JSON log writer; cancellation must return exit code 0, close an idle connection, log `resolver stopped`, and release the port. Repeated lookups exercise the real LRU; the domain cache tests separately verify that hits bypass the store.
+The supplied 19 store tests run against real databases and cover assigned IDs, uniqueness, concurrent inserts, pagination, cancellation, click time windows, and indexes. The daemon tests cover rejected arguments, invalid configuration and DSNs, refused connections, failed migrations, occupied ports, credential redaction, and a complete lifecycle with eight concurrent clients. Its integration tests create and remove a separate PostgreSQL schema for each test.
+
+Startup is synchronized through a concurrency-safe JSON log writer; cancellation must return exit code 0, close an idle connection, log `resolver stopped`, and release the port. The lifecycle test resolves a link, deletes its database row, and resolves it again to prove that the cache serves subsequent requests. Service tests cover generator errors, aliases, retry limits, and store-assigned IDs, including 512 `Shorten` calls across 32 goroutines; the shared-generator test checks 2,048 unique codes with identical random bytes under `-race`.
 
 The resolver client tests use a real TCP server for successful, missing, expired, and failed lookups. They also check invalid arguments, unavailable servers, response parsing, and interruption of a blocked read by a 100-millisecond parent deadline. The supplied `internal/transport/tcp/hw6_test.go` remains unchanged.
 
@@ -360,7 +406,7 @@ Regression tests cover complete and fragmented input reads, empty input, whitesp
 | M4 | 8–9 | LRU, byte trie, top-N heap, code generator, cache integration, benchmarks |
 | M5 | 10–11 | Ingestion pipeline, worker pool, synchronisation |
 | M6 | 12–13 | TCP resolver, graceful shutdown, Docker |
-| M7 | 14 | PostgreSQL and MongoDB stores |
+| M7 | 14 | PostgreSQL and MongoDB stores, generated codes, Compose integration |
 | M8 | 15–16 | `net/http` first, then a framework; REST and Swagger |
 | M9 | 17–19 | Validation, JWT and middleware, WebSockets |
 | M10 | 20–21 | Production hardening and project defence |
