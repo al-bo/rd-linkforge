@@ -19,6 +19,12 @@ type Shortener interface {
 	Delete(ctx context.Context, ownerID, code string) error
 }
 
+// CodeGenerator provides short codes.
+// Implementations must be safe for concurrent use.
+type CodeGenerator interface {
+	Next() (string, error)
+}
+
 // NoopShortener satisfies Shortener and does nothing. Implemented in M2.
 type NoopShortener struct{}
 
@@ -32,15 +38,18 @@ func (NoopShortener) List(context.Context, string, Page) ([]Link, error) { retur
 
 func (NoopShortener) Delete(context.Context, string, string) error { return nil }
 
-// Service shortens and resolves links. Shorten and Delete are not safe for
-// concurrent use. Resolve may run concurrently when no caller uses Shorten or
-// Delete, provided the store, cache, and clock support concurrent reads/calls.
+// Service shortens and resolves links. Resolve, List, and Delete are safe for
+// concurrent use when the store, cache, and clock support concurrent calls.
+// Under the same conditions, Shorten is also safe for concurrent use when a
+// concurrency-safe CodeGenerator is configured; otherwise, Shorten calls must
+// be serialized because they share an unsynchronized ID counter.
 // Configure options before sharing a Service; do not copy it after first use.
 type Service struct {
-	store  Store
-	now    func() time.Time
-	nextID uint64
-	cache  Cache
+	store         Store
+	now           func() time.Time
+	nextID        uint64
+	cache         Cache
+	codeGenerator CodeGenerator
 }
 
 // Option configures a Service before use; it must not be applied concurrently
@@ -65,6 +74,14 @@ func WithFirstID(id uint64) Option {
 func WithCache(c Cache) Option {
 	return func(s *Service) {
 		s.cache = c
+	}
+}
+
+// WithCodeGenerator makes Shorten take generated codes from g, and leave the ID to the
+// store: a link is created with ID 0 and the store returns it with the ID it assigned.
+func WithCodeGenerator(g CodeGenerator) Option {
+	return func(s *Service) {
+		s.codeGenerator = g
 	}
 }
 
@@ -119,7 +136,13 @@ func (s *Service) Shorten(ctx context.Context, r ShortenRequest) (Link, error) {
 		return Link{}, ErrEmptyOwner
 	}
 
-	l, err := New(s.nextID, r.Target)
+	var id uint64 = 0
+
+	if s.codeGenerator == nil {
+		id = s.nextID
+	}
+
+	l, err := New(id, r.Target)
 
 	if err != nil {
 		return Link{}, err
@@ -144,15 +167,28 @@ func (s *Service) Shorten(ctx context.Context, r ShortenRequest) (Link, error) {
 	l.CreatedAt = now
 
 	for range maxAttempts {
-		l.ID = s.nextID
-		l.Code = r.Alias
-		if l.Code == "" {
+		if s.codeGenerator == nil {
+			l.ID = s.nextID
+		}
+
+		if r.Alias != "" {
+			l.Code = r.Alias
+		} else if s.codeGenerator != nil {
+			code, err := s.codeGenerator.Next()
+			if err != nil {
+				return Link{}, fmt.Errorf("link: shorten: generate code: %w", err)
+			}
+			l.Code = code
+		} else {
 			l.Code = base62.EncodeWidth(l.ID, 6)
 		}
 
 		addedLink, createErr := s.store.Create(ctx, l)
 		if createErr == nil {
-			s.nextID++
+			if s.codeGenerator == nil {
+				s.nextID++
+
+			}
 			return addedLink, nil
 		}
 
@@ -167,7 +203,9 @@ func (s *Service) Shorten(ctx context.Context, r ShortenRequest) (Link, error) {
 			}
 		}
 
-		s.nextID++
+		if s.codeGenerator == nil {
+			s.nextID++
+		}
 	}
 
 	return Link{}, &AliasError{
