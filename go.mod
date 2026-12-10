@@ -16,4 +16,7 @@ require (
 	golang.org/x/text v0.41.0
 )
 
-require github.com/jackc/puddle/v2 v2.2.3 // indirect
+require (
+	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/jackc/puddle/v2 v2.2.3
+)
