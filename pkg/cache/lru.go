@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"errors"
 	"sync"
+	"time"
 )
 
 // ErrInvalidCapacity indicates that the requested capacity is not positive.
@@ -16,25 +17,60 @@ type LRU[K comparable, V any] struct {
 	list   list.List
 	keyMap map[K]*list.Element
 	size   int
+	ttl    time.Duration
+	now    func() time.Time
 }
 
 type entry[K comparable, V any] struct {
-	key   K
-	value V
+	key       K
+	value     V
+	expiresAt time.Time
 }
 
 var _ Cache[string, int] = (*LRU[string, int])(nil)
 
+type options struct {
+	ttl time.Duration
+	now func() time.Time
+}
+
+type Option func(*options)
+
+func WithTTL(ttl time.Duration) Option {
+	return func(cfg *options) {
+		if ttl > 0 {
+			cfg.ttl = ttl
+		}
+	}
+}
+
+func WithClock(now func() time.Time) Option {
+	return func(cfg *options) {
+		if now != nil {
+			cfg.now = now
+		}
+	}
+}
+
 // NewLRU returns nil and ErrInvalidCapacity when capacity is zero or negative.
-func NewLRU[K comparable, V any](capacity int) (*LRU[K, V], error) {
+func NewLRU[K comparable, V any](capacity int, opts ...Option) (*LRU[K, V], error) {
 	if capacity <= 0 {
 		return nil, ErrInvalidCapacity
 	}
 
-	return &LRU[K, V]{
+	cfg := options{now: time.Now}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	lru := &LRU[K, V]{
 		keyMap: make(map[K]*list.Element),
 		size:   capacity,
-	}, nil
+		ttl:    cfg.ttl,
+		now:    cfg.now,
+	}
+
+	return lru, nil
 }
 
 // Get marks a hit as most recently used. A miss returns the zero value and false.
@@ -45,12 +81,19 @@ func (c *LRU[K, V]) Get(key K) (V, bool) {
 	var empty V
 	v, ok := c.keyMap[key]
 
-	if ok {
-		c.list.MoveToFront(v)
-		return v.Value.(entry[K, V]).value, true
+	if !ok {
+		return empty, false
 	}
 
-	return empty, false
+	item := v.Value.(entry[K, V])
+	if c.ttl > 0 && !c.now().Before(item.expiresAt) {
+		c.list.Remove(v)
+		delete(c.keyMap, key)
+		return empty, false
+	}
+
+	c.list.MoveToFront(v)
+	return item.value, true
 }
 
 // Put adds or updates key and marks it as most recently used.
@@ -59,8 +102,13 @@ func (c *LRU[K, V]) Put(key K, value V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	item := entry[K, V]{key: key, value: value}
+	if c.ttl > 0 {
+		item.expiresAt = c.now().Add(c.ttl)
+	}
+
 	if element, ok := c.keyMap[key]; ok {
-		element.Value = entry[K, V]{key: key, value: value}
+		element.Value = item
 		c.list.MoveToFront(element)
 		return
 	}
@@ -72,7 +120,7 @@ func (c *LRU[K, V]) Put(key K, value V) {
 		delete(c.keyMap, oldKey)
 	}
 
-	element := c.list.PushFront(entry[K, V]{key: key, value: value})
+	element := c.list.PushFront(item)
 	c.keyMap[key] = element
 }
 
