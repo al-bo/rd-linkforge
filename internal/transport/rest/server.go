@@ -166,6 +166,19 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
+	router.Get(routeReadyz, func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		err := s.isReady(ctx)
+
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+		} else {
+			s.logger.ErrorContext(ctx, "request:", slog.Any("request", err))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		}
+	})
+
 	return router
 }
 
