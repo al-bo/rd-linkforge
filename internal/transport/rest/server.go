@@ -179,6 +179,15 @@ func (s *Server) Handler() http.Handler {
 		}
 	})
 
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Group(func(r chi.Router) {
+			r.Use(s.authMiddleware)
+
+			r.Get(routeLinks, s.handleListLinks)
+		})
+
+	})
+
 	return router
 }
 
