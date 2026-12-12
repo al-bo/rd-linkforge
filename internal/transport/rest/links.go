@@ -11,6 +11,12 @@ import (
 	"github.com/al-bo/rd-linkforge/internal/link"
 )
 
+type createLinkRequest struct {
+	Target    string    `json:"target"`
+	Alias     string    `json:"alias"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 type linkResponse struct {
 	Code      string    `json:"code"`
 	Target    string    `json:"target"`
@@ -34,13 +40,31 @@ type linkPageResponse struct {
 	NextCursor string         `json:"next_cursor,omitempty"`
 }
 
-func (s *Server) handleListLinks(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID, ok := ctx.Value(userIDKey{}).(string)
-	if !ok || userID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid token")
+func (s *Server) handleCreateLink(w http.ResponseWriter, r *http.Request) {
+	userID := userIDFromContext(r.Context())
+
+	var req createLinkRequest
+	if !readJSON(w, r, &req) {
 		return
 	}
+
+	created, err := s.links.Shorten(r.Context(), link.ShortenRequest{
+		Target:    req.Target,
+		Alias:     req.Alias,
+		OwnerID:   userID,
+		ExpiresAt: req.ExpiresAt,
+	})
+	if err != nil {
+		s.writeLinkError(w, r, err)
+		return
+	}
+
+	w.Header().Set("Location", r.URL.Path+"/"+created.Code)
+	writeJSON(w, http.StatusCreated, newLinkResponse(created))
+}
+
+func (s *Server) handleListLinks(w http.ResponseWriter, r *http.Request) {
+	userID := userIDFromContext(r.Context())
 
 	q := r.URL.Query()
 	page := link.Page{Cursor: q.Get("cursor")}
@@ -54,14 +78,9 @@ func (s *Server) handleListLinks(w http.ResponseWriter, r *http.Request) {
 	}
 	page = page.Normalize()
 
-	links, err := s.links.List(ctx, userID, page)
-	if errors.Is(err, link.ErrInvalidCursor) {
-		writeError(w, http.StatusBadRequest, "validation_failed", "invalid cursor")
-		return
-	}
+	links, err := s.links.List(r.Context(), userID, page)
 	if err != nil {
-		s.logger.ErrorContext(ctx, "list links", slog.Any("error", err))
-		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		s.writeLinkError(w, r, err)
 		return
 	}
 
@@ -74,4 +93,22 @@ func (s *Server) handleListLinks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) writeLinkError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, link.ErrAliasTaken):
+		writeError(w, http.StatusConflict, "alias_taken", "alias is already taken")
+	case errors.Is(err, link.ErrEmptyTarget), errors.Is(err, link.ErrInvalidTarget), errors.Is(err, link.ErrUnsupportedScheme):
+		writeError(w, http.StatusBadRequest, "validation_failed", "target must be a valid HTTP or HTTPS URL")
+	case errors.Is(err, link.ErrInvalidAlias), errors.Is(err, link.ErrReservedAlias):
+		writeError(w, http.StatusBadRequest, "validation_failed", "invalid or reserved alias")
+	case errors.Is(err, link.ErrInvalidExpiry):
+		writeError(w, http.StatusBadRequest, "validation_failed", "expires_at must be in the future")
+	case errors.Is(err, link.ErrInvalidCursor):
+		writeError(w, http.StatusBadRequest, "validation_failed", "invalid cursor")
+	default:
+		s.logger.ErrorContext(r.Context(), "link request failed", slog.String("method", r.Method), slog.Any("error", err))
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+	}
 }

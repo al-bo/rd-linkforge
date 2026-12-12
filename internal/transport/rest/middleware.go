@@ -8,6 +8,10 @@ import (
 
 type userIDKey struct{}
 
+func userIDFromContext(ctx context.Context) string {
+	return ctx.Value(userIDKey{}).(string)
+}
+
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := r.Header.Get("Authorization")

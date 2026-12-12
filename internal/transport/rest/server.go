@@ -183,9 +183,9 @@ func (s *Server) Handler() http.Handler {
 		api.Group(func(r chi.Router) {
 			r.Use(s.authMiddleware)
 
+			r.Post(routeLinks, s.handleCreateLink)
 			r.Get(routeLinks, s.handleListLinks)
 		})
-
 	})
 
 	return router
