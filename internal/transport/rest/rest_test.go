@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"YOUR_MODULE/internal/auth"
-	"YOUR_MODULE/internal/click"
-	"YOUR_MODULE/internal/link"
-	"YOUR_MODULE/internal/store"
+	"github.com/al-bo/rd-linkforge/internal/auth"
+	"github.com/al-bo/rd-linkforge/internal/click"
+	"github.com/al-bo/rd-linkforge/internal/link"
+	"github.com/al-bo/rd-linkforge/internal/store"
 )
 
 var epoch = time.Date(2030, 1, 2, 10, 30, 0, 0, time.UTC)
