@@ -13,5 +13,5 @@ FROM gcr.io/distroless/static-debian13:nonroot
 
 COPY --from=build /out/linkforged /linkforged
 USER 65532:65532
-EXPOSE 7070
+EXPOSE 7070 8080
 ENTRYPOINT ["/linkforged"]

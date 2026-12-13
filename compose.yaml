@@ -24,6 +24,7 @@ services:
 
   app:
     build: .
+    stop_grace_period: 20s
     depends_on:
       postgres:
         condition: service_healthy
@@ -35,3 +36,4 @@ services:
       LF_JWT_SECRET: 0123456789abcdef0123456789abcdef
     ports:
       - "7070:7070"
+      - "8080:8080"
