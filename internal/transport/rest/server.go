@@ -191,6 +191,11 @@ func (s *Server) Handler() http.Handler {
 	router.Get(routeRedirect, s.handleRedirect)
 
 	router.Route("/api/v1", func(api chi.Router) {
+		if s.accounts != nil {
+			api.Post(routeRegister, s.handleRegister)
+			api.Post(routeLogin, s.handleLogin)
+		}
+
 		api.Group(func(r chi.Router) {
 			r.Use(s.authMiddleware)
 
