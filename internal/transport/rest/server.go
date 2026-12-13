@@ -4,6 +4,7 @@ package rest
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"errors"
 	"io"
 	"log/slog"
@@ -23,6 +24,9 @@ import (
 var ErrStarted = errors.New("rest: server was already started")
 
 var _ transport.Server = (*Server)(nil)
+
+//go:embed openapi.yaml
+var openAPISpec string
 
 // Accounts is what the server needs to register and log users in. *auth.Service satisfies it.
 // Implementations must support concurrent calls.
@@ -177,6 +181,11 @@ func (s *Server) Handler() http.Handler {
 			s.logger.ErrorContext(ctx, "request:", slog.Any("request", err))
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 		}
+	})
+
+	router.Get(routeOpenAPI, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/yaml")
+		_, _ = io.WriteString(w, openAPISpec)
 	})
 
 	router.Get(routeRedirect, s.handleRedirect)

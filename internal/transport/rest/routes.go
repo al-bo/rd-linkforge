@@ -4,7 +4,7 @@ const (
 	routeHealthz   = "/healthz"
 	routeReadyz    = "/readyz"
 	routeRedirect  = "/{code}"
-	routeOpenApi   = "/openapi.yaml"
+	routeOpenAPI   = "/openapi.yaml"
 	routeRegister  = "/auth/register"
 	routeLogin     = "/auth/login"
 	routeLinks     = "/links"
