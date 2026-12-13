@@ -15,19 +15,26 @@ import (
 
 	"github.com/al-bo/rd-linkforge/internal/config"
 	"github.com/al-bo/rd-linkforge/internal/link"
+	"github.com/al-bo/rd-linkforge/internal/store/mongodb"
 	"github.com/al-bo/rd-linkforge/internal/store/postgres"
 	"github.com/al-bo/rd-linkforge/internal/transport"
 	"github.com/al-bo/rd-linkforge/internal/transport/tcp"
 	"github.com/al-bo/rd-linkforge/pkg/cache"
 	"github.com/al-bo/rd-linkforge/pkg/shortid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // EnvLoader reads configuration values. Each run calls it synchronously;
 // callers sharing it across runs must provide a concurrency-safe function.
 type EnvLoader = func(string) (string, bool)
 
-const shutdownTimeout = 15 * time.Second
+const (
+	shutdownTimeout = 15 * time.Second
+	cacheTTL        = 5 * time.Minute
+	tokenTTL        = 15 * time.Minute
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -88,8 +95,31 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		return 1
 	}
 
-	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize)
+	mongoClient, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURI))
+	if err != nil {
+		logger.ErrorContext(ctx, "connect to mongodb: invalid connection configuration")
+		return 1
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := mongoClient.Disconnect(closeCtx); err != nil {
+			logger.ErrorContext(closeCtx, "disconnect from mongodb: failed")
+		}
+	}()
 
+	if err := mongoClient.Ping(ctx, nil); err != nil {
+		logger.ErrorContext(ctx, "connect to mongodb: ping failed")
+		return 1
+	}
+
+	clickStore := mongodb.NewClickStore(mongoClient.Database("linkforge"))
+	if err := clickStore.EnsureIndexes(ctx); err != nil {
+		logger.ErrorContext(ctx, "connect to mongodb: ensure indexes failed")
+		return 1
+	}
+
+	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize, cache.WithTTL(cacheTTL))
 	if err != nil {
 		logger.ErrorContext(ctx, "cache failed:", slog.Any("error", err))
 		return 1
