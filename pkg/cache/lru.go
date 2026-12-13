@@ -12,6 +12,8 @@ var ErrInvalidCapacity = errors.New("cache: capacity must be positive")
 
 // LRU is a bounded least-recently-used cache. It is safe for concurrent use.
 // Use NewLRU to initialize an LRU. An LRU must not be copied after first use.
+// Expiration is lazy. Len and Keys include expired entries until Get discovers
+// and removes them, or they are otherwise deleted or evicted.
 type LRU[K comparable, V any] struct {
 	mu     sync.Mutex
 	list   list.List
@@ -34,6 +36,8 @@ type options struct {
 	now func() time.Time
 }
 
+// Option configures an LRU during construction. Options returned by this
+// package can be reused across concurrent calls to NewLRU.
 type Option func(*options)
 
 func WithTTL(ttl time.Duration) Option {

@@ -15,6 +15,8 @@ const defaultBcryptCost = 12
 // The salt and digest stay fixed; the cost matches real password checks.
 const dummyHashFormat = "$2a$%02d$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga"
 
+// Service registers users and authenticates credentials. It is safe for
+// concurrent use if its UserStore and Issuer are safe for concurrent use.
 type Service struct {
 	users      UserStore
 	issuer     Issuer
@@ -26,6 +28,8 @@ type serviceOptions struct {
 	bcryptCost int
 }
 
+// ServiceOption configures a Service during construction. Options returned by
+// this package can be reused across concurrent calls to NewService.
 type ServiceOption func(*serviceOptions)
 
 func NewService(users UserStore, issuer Issuer, opts ...ServiceOption) *Service {

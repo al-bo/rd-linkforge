@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -68,7 +69,12 @@ func (s *Server) handleCreateLink(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListLinks(w http.ResponseWriter, r *http.Request) {
 	userID := userIDFromContext(r.Context())
 
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "validation_failed", "invalid query parameters")
+		return
+	}
+
 	page := link.Page{Cursor: q.Get("cursor")}
 	if q.Has("limit") {
 		limit, err := strconv.Atoi(q.Get("limit"))
@@ -149,6 +155,8 @@ func (s *Server) writeLinkError(w http.ResponseWriter, r *http.Request, err erro
 		writeError(w, http.StatusBadRequest, "validation_failed", "expires_at must be in the future")
 	case errors.Is(err, link.ErrInvalidCursor):
 		writeError(w, http.StatusBadRequest, "validation_failed", "invalid cursor")
+	case errors.Is(err, link.ErrEmptyOwner):
+		writeError(w, http.StatusBadRequest, "validation_failed", "owner is required")
 	default:
 		s.logger.ErrorContext(r.Context(), "link request failed", slog.String("method", r.Method), slog.Any("error", err))
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")

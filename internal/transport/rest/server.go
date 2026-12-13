@@ -183,9 +183,11 @@ func (s *Server) Handler() http.Handler {
 		}
 	})
 
-	router.Get(routeOpenAPI, func(w http.ResponseWriter, _ *http.Request) {
+	router.Get(routeOpenAPI, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
-		_, _ = io.WriteString(w, openAPISpec)
+		if _, err := io.WriteString(w, openAPISpec); err != nil {
+			s.logger.ErrorContext(r.Context(), "write OpenAPI document", slog.Any("error", err))
+		}
 	})
 
 	router.Get(routeRedirect, s.handleRedirect)

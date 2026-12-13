@@ -9,6 +9,8 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// Tokens issues and verifies JWT access tokens. It is safe for concurrent use
+// if the supplied clock is safe for concurrent use.
 type Tokens struct {
 	secret []byte
 	ttl    time.Duration
@@ -22,6 +24,8 @@ type tokenOptions struct {
 	now func() time.Time
 }
 
+// TokenOption configures Tokens during construction. Options returned by this
+// package can be reused across concurrent calls to NewTokens.
 type TokenOption func(*tokenOptions)
 
 func WithTokenClock(now func() time.Time) TokenOption {

@@ -49,7 +49,7 @@ func main() {
 	os.Exit(code)
 }
 
-func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) int {
+func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (exitCode int) {
 	if env == nil {
 		env = os.LookupEnv
 	}
@@ -85,7 +85,12 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		logger.ErrorContext(ctx, "connect to postgres: invalid connection configuration")
 		return 1
 	}
-	defer pool.Close()
+	defer func() {
+		pool.Close()
+		if exitCode == 0 {
+			logger.Info("stopped")
+		}
+	}()
 
 	pingErr := pool.Ping(ctx)
 
@@ -106,11 +111,11 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		logger.ErrorContext(ctx, "connect to mongodb: invalid connection configuration")
 		return 1
 	}
+	var stopApp func(context.Context) error
 	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := mongoClient.Disconnect(closeCtx); err != nil {
-			logger.ErrorContext(closeCtx, "disconnect from mongodb: failed")
+		if err := shutdown(stopApp, mongoClient.Disconnect); err != nil {
+			logger.ErrorContext(ctx, "shutdown:", slog.Any("error", err))
+			exitCode = 1
 		}
 	}()
 
@@ -178,36 +183,42 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 	)
 
 	servers := []transport.Server{tcpServer, restServer}
-
-	shutdown := func(started []transport.Server) error {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-
+	started := 0
+	stopApp = func(shutdownCtx context.Context) error {
 		// Stop HTTP first so no new clicks arrive while the pipeline drains.
 		var stopErr error
-		for i := len(started) - 1; i >= 0; i-- {
-			stopErr = errors.Join(stopErr, started[i].Shutdown(shutdownCtx))
+		for i := started - 1; i >= 0; i-- {
+			stopErr = errors.Join(stopErr, servers[i].Shutdown(shutdownCtx))
 		}
 		stopErr = errors.Join(stopErr, pipeline.Shutdown(shutdownCtx))
 		counters.Close()
 		return stopErr
 	}
 
-	for i, srv := range servers {
+	for _, srv := range servers {
 		if err := srv.Start(context.Background()); err != nil {
-			stopErr := shutdown(servers[:i])
-			logger.ErrorContext(ctx, "start listener:", slog.Any("error", errors.Join(err, stopErr)))
+			logger.ErrorContext(ctx, "start listener:", slog.Any("error", err))
 			return 1
 		}
+		started++
 		logger.Info("listening", "addr", srv.Addr())
 	}
 
 	<-ctx.Done()
-	if err := shutdown(servers); err != nil {
-		logger.ErrorContext(ctx, "shutdown:", slog.Any("error", err))
-		return 1
-	}
-
-	logger.Info("stopped")
 	return 0
+}
+
+func shutdown(stopApp, disconnectMongo func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	var stopErr error
+	if stopApp != nil {
+		stopErr = stopApp(ctx)
+	}
+	if err := disconnectMongo(ctx); err != nil {
+		// Driver errors can include the connection URI.
+		stopErr = errors.Join(stopErr, errors.New("disconnect from mongodb: failed"))
+	}
+	return stopErr
 }
