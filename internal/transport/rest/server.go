@@ -185,6 +185,10 @@ func (s *Server) Handler() http.Handler {
 
 			r.Post(routeLinks, s.handleCreateLink)
 			r.Get(routeLinks, s.handleListLinks)
+			r.Get(routeLink, s.handleGetLink)
+			r.Delete(routeLink, s.handleDeleteLink)
+			r.Get(routeLinkStats, s.handleLinkStats)
+			r.Get(routeTopStats, s.handleTopStats)
 		})
 	})
 

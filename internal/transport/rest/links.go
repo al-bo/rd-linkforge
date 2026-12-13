@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/al-bo/rd-linkforge/internal/base62"
 	"github.com/al-bo/rd-linkforge/internal/link"
 )
@@ -95,8 +97,48 @@ func (s *Server) handleListLinks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) resolveOwnedLink(r *http.Request) (link.Link, error) {
+	code := chi.URLParam(r, "code")
+	resolved, err := s.links.Resolve(r.Context(), code)
+	if err != nil {
+		return link.Link{}, err
+	}
+	if resolved.OwnerID != userIDFromContext(r.Context()) {
+		return link.Link{}, link.ErrForbidden
+	}
+	return resolved, nil
+}
+
+func (s *Server) handleGetLink(w http.ResponseWriter, r *http.Request) {
+	resolved, err := s.resolveOwnedLink(r)
+	if err != nil {
+		s.writeLinkError(w, r, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, newLinkResponse(resolved))
+}
+
+func (s *Server) handleDeleteLink(w http.ResponseWriter, r *http.Request) {
+	userID := userIDFromContext(r.Context())
+	code := chi.URLParam(r, "code")
+
+	if err := s.links.Delete(r.Context(), userID, code); err != nil {
+		s.writeLinkError(w, r, err)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) writeLinkError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, link.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "link not found")
+	case errors.Is(err, link.ErrForbidden):
+		writeError(w, http.StatusForbidden, "forbidden", "access to this link is forbidden")
+	case errors.Is(err, link.ErrExpired):
+		writeError(w, http.StatusGone, "expired", "link has expired")
 	case errors.Is(err, link.ErrAliasTaken):
 		writeError(w, http.StatusConflict, "alias_taken", "alias is already taken")
 	case errors.Is(err, link.ErrEmptyTarget), errors.Is(err, link.ErrInvalidTarget), errors.Is(err, link.ErrUnsupportedScheme):
