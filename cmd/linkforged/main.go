@@ -1,9 +1,12 @@
-// Command linkforged serves a JSON Lines link database over TCP.
+// Command linkforged serves the TCP resolver and the REST API.
 package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,11 +16,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/al-bo/rd-linkforge/internal/auth"
+	"github.com/al-bo/rd-linkforge/internal/click"
 	"github.com/al-bo/rd-linkforge/internal/config"
 	"github.com/al-bo/rd-linkforge/internal/link"
 	"github.com/al-bo/rd-linkforge/internal/store/mongodb"
 	"github.com/al-bo/rd-linkforge/internal/store/postgres"
 	"github.com/al-bo/rd-linkforge/internal/transport"
+	"github.com/al-bo/rd-linkforge/internal/transport/rest"
 	"github.com/al-bo/rd-linkforge/internal/transport/tcp"
 	"github.com/al-bo/rd-linkforge/pkg/cache"
 	"github.com/al-bo/rd-linkforge/pkg/shortid"
@@ -131,38 +137,77 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		link.WithCodeGenerator(shortid.NewCodeGenerator(rand.Reader)),
 	)
 
-	var srv transport.Server = tcp.NewServer(
+	tokens, err := auth.NewTokens([]byte(cfg.JWTSecret), tokenTTL)
+	if err != nil {
+		logger.ErrorContext(ctx, "jwt failed:", slog.Any("error", err))
+		return 1
+	}
+
+	userStore := postgres.NewUserStore(pool)
+
+	accounts := auth.NewService(userStore, tokens)
+	counters := click.NewCounters()
+	pipeline := click.NewPipeline(clickStore, click.WithSink(counters))
+	pipeline.Start()
+
+	mac := hmac.New(sha256.New, []byte(cfg.JWTSecret))
+	mac.Write([]byte("ip-hash"))
+	ipHashKey := mac.Sum(nil)
+
+	tcpServer := tcp.NewServer(
 		cfg.TCPAddr,
 		service,
 		tcp.WithLogger(logger),
 	)
 
-	startErr := srv.Start(context.Background())
+	restServer := rest.NewServer(
+		cfg.HTTPAddr,
+		service,
+		rest.WithVerifier(tokens),
+		rest.WithAccounts(accounts),
+		rest.WithIngester(pipeline),
+		rest.WithAggregator(counters),
+		rest.WithIPHashKey(ipHashKey),
+		rest.WithLogger(logger),
+		rest.WithReadiness(func(ctx context.Context) error {
+			return errors.Join(
+				pool.Ping(ctx),
+				mongoClient.Ping(ctx, nil),
+			)
+		}),
+	)
 
-	if startErr != nil {
-		logger.ErrorContext(ctx, "start resolver:", slog.Any("error", startErr))
-		return 1
+	servers := []transport.Server{tcpServer, restServer}
+
+	shutdown := func(started []transport.Server) error {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+
+		// Stop HTTP first so no new clicks arrive while the pipeline drains.
+		var stopErr error
+		for i := len(started) - 1; i >= 0; i-- {
+			stopErr = errors.Join(stopErr, started[i].Shutdown(shutdownCtx))
+		}
+		stopErr = errors.Join(stopErr, pipeline.Shutdown(shutdownCtx))
+		counters.Close()
+		return stopErr
 	}
 
-	logger.Info("resolver started",
-		"addr", srv.Addr(),
-	)
+	for i, srv := range servers {
+		if err := srv.Start(context.Background()); err != nil {
+			stopErr := shutdown(servers[:i])
+			logger.ErrorContext(ctx, "start listener:", slog.Any("error", errors.Join(err, stopErr)))
+			return 1
+		}
+		logger.Info("listening", "addr", srv.Addr())
+	}
 
 	<-ctx.Done()
-
-	shutdownCtx, cancel := context.WithTimeout(
-		context.Background(),
-		shutdownTimeout,
-	)
-	defer cancel()
-	shutDownErr := srv.Shutdown(shutdownCtx)
-
-	if shutDownErr != nil {
-		logger.ErrorContext(shutdownCtx, "stop resolver:", slog.Any("error", shutDownErr))
-
+	if err := shutdown(servers); err != nil {
+		logger.ErrorContext(ctx, "shutdown:", slog.Any("error", err))
 		return 1
 	}
 
-	logger.Info("resolver stopped")
+	logger.Info("stopped")
 	return 0
 }
