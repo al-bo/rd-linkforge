@@ -4,7 +4,6 @@ package rest
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"errors"
 	"io"
 	"log/slog"
@@ -24,9 +23,6 @@ import (
 var ErrStarted = errors.New("rest: server was already started")
 
 var _ transport.Server = (*Server)(nil)
-
-//go:embed openapi.yaml
-var openAPISpec string
 
 // Accounts is what the server needs to register and log users in. *auth.Service satisfies it.
 // Implementations must support concurrent calls.
@@ -183,12 +179,7 @@ func (s *Server) Handler() http.Handler {
 		}
 	})
 
-	router.Get(routeOpenAPI, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/yaml")
-		if _, err := io.WriteString(w, openAPISpec); err != nil {
-			s.logger.ErrorContext(r.Context(), "write OpenAPI document", slog.Any("error", err))
-		}
-	})
+	s.registerDocs(router)
 
 	router.Get(routeRedirect, s.handleRedirect)
 

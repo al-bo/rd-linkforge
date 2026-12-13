@@ -187,6 +187,18 @@ Both TCP lookups should print `https://go.dev`. The HTTP request to `/hello1` sh
 
 Run `docker compose stop` to keep the containers and data for another session. To delete the demo containers and their database volumes, run `docker compose down -v`.
 
+## Swagger UI
+
+Run `docker compose up -d --build --wait` and open [Swagger UI](http://localhost:8080/docs/). Keep the trailing slash. The path `/docs` is available as a short link. The Go binary includes the [UI files](internal/transport/rest/docs/swagger-ui/README.md) and serves the [OpenAPI document](internal/transport/rest/openapi.yaml) at `/openapi.yaml`. Requests use the same host and port as the page.
+
+Expand an operation, select **Try it out**, edit the request and click **Execute**. These requests use the running service and its databases.
+
+1. Register a test account with `POST /api/v1/auth/register`. Use a unique email and a password of 8 to 72 bytes.
+2. Call `POST /api/v1/auth/login` with the same credentials. Copy the value of `access_token`.
+3. Click **Authorize** and paste the token without quotes or the `Bearer` prefix. Confirm and close the dialog. Swagger UI adds the prefix for protected operations. Reloading the page clears the token.
+4. In `POST /api/v1/links`, run **Generate a short code** and **Choose a custom alias**. Both return `201` when the alias is free. Repeat the alias for `409 alias_taken` or choose **Invalid target (400)** for `400 validation_failed`.
+5. Open the short link in another tab to record a click. After the batch is saved, use its code in `GET /api/v1/links/{code}/stats`. To inspect the redirect itself, run `curl -i http://localhost:8080/go-docs` with your code. The browser follows redirects and can block external destinations.
+
 ## Private images in GitHub Container Registry
 
 After a pull request is merged into `main`, the resulting push runs CI. Once both `check` and `lint` succeed, the `publish` job builds and pushes `ghcr.io/al-bo/linkforged:latest` and `ghcr.io/al-bo/linkforged:sha-<full-commit-SHA>`. Direct pushes to `main` also publish; pull requests and manual CI runs do not. Newer runs on the same ref cancel older runs so an outdated build does not publish after a newer one.

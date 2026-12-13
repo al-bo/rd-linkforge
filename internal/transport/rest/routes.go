@@ -5,6 +5,7 @@ const (
 	routeReadyz    = "/readyz"
 	routeRedirect  = "/{code}"
 	routeOpenAPI   = "/openapi.yaml"
+	routeDocs      = "/docs/"
 	routeRegister  = "/auth/register"
 	routeLogin     = "/auth/login"
 	routeLinks     = "/links"

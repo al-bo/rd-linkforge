@@ -2,14 +2,27 @@ openapi: 3.0.3
 info:
   title: Linkforge API
   version: 1.0.0
-  description: URL shortener with click statistics.
+  description: |
+    Register an account and log in. Copy the `access_token` into **Authorize** without
+    the `Bearer` prefix. Then create a short link and use its code to inspect click statistics.
 servers:
-  - url: http://localhost:8080
+  - url: /
+    description: Current server
+tags:
+  - name: Accounts
+  - name: Links
+  - name: Statistics
+  - name: Redirects
+  - name: Health
 paths:
   /{code}:
     get:
+      tags: [Redirects]
+      operationId: followLink
       summary: Follow a short link
-      description: Redirects to the target of the link and counts the click.
+      description: |
+        A successful redirect counts one click. Browsers follow the redirect and may
+        block the destination. Use `curl -i` without `-L` to inspect the 302 and Location header.
       parameters:
         - $ref: '#/components/parameters/Code'
       responses:
@@ -20,12 +33,15 @@ paths:
               schema:
                 type: string
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/NotFound'
         '410':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Expired'
   /api/v1/auth/register:
     post:
+      tags: [Accounts]
+      operationId: register
       summary: Register a user
+      description: Use a unique email and a password of 8 to 72 bytes. An existing email returns `409 email_taken`.
       requestBody:
         required: true
         content:
@@ -40,12 +56,15 @@ paths:
               schema:
                 $ref: '#/components/schemas/User'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/InvalidCredentials'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/EmailTaken'
   /api/v1/auth/login:
     post:
+      tags: [Accounts]
+      operationId: login
       summary: Log in and get an access token
+      description: Use the same credentials as for registration. The access token expires after 15 minutes.
       requestBody:
         required: true
         content:
@@ -60,12 +79,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/AccessToken'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/InvalidCredentials'
         '401':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/LoginFailed'
   /api/v1/links:
     post:
+      tags: [Links]
+      operationId: createLink
       summary: Create a link
+      description: |
+        Omit `alias` or send `"alias": ""` to generate a code. Reusing an alias returns `409 alias_taken`.
+        Invalid targets, aliases and expiration dates return `400 validation_failed`.
       security:
         - bearer: []
       requestBody:
@@ -74,32 +98,57 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CreateLink'
+            examples:
+              generated:
+                summary: Generate a short code
+                value:
+                  target: https://go.dev
+              customAlias:
+                summary: Choose a custom alias
+                value:
+                  target: https://go.dev/doc/
+                  alias: go-docs
+              invalidTarget:
+                summary: Invalid target (400)
+                value:
+                  target: ftp://example.com
       responses:
         '201':
           description: The link was created.
+          headers:
+            Location:
+              description: API path of the new link.
+              schema:
+                type: string
+                example: /api/v1/links/go-docs
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Link'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/InvalidLink'
         '401':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Unauthorized'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AliasTaken'
     get:
+      tags: [Links]
+      operationId: listLinks
       summary: List the links of the owner
       security:
         - bearer: []
       parameters:
         - name: cursor
           in: query
+          description: Pass the next_cursor from the previous page.
           schema:
             type: string
         - name: limit
           in: query
+          description: The server caps the page size at 100.
           schema:
             type: integer
+            default: 20
       responses:
         '200':
           description: One page of links, oldest first.
@@ -108,11 +157,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/LinkPage'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/InvalidPage'
         '401':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Unauthorized'
   /api/v1/links/{code}:
     get:
+      tags: [Links]
+      operationId: getLink
       summary: Get a link
       security:
         - bearer: []
@@ -126,14 +177,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/Link'
         '401':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Forbidden'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/NotFound'
         '410':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Expired'
     delete:
+      tags: [Links]
+      operationId: deleteLink
       summary: Delete a link
       security:
         - bearer: []
@@ -143,14 +196,17 @@ paths:
         '204':
           description: The link was deleted.
         '401':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Forbidden'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/NotFound'
   /api/v1/links/{code}/stats:
     get:
+      tags: [Statistics]
+      operationId: linkStats
       summary: Clicks of a link over time
+      description: Only the owner can see these buckets. New clicks appear after the current batch is saved.
       security:
         - bearer: []
       parameters:
@@ -171,15 +227,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/Series'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/InvalidStatsQuery'
         '401':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Forbidden'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/Expired'
   /api/v1/stats/top:
     get:
+      tags: [Statistics]
+      operationId: topLinks
       summary: The most clicked links
       security:
         - bearer: []
@@ -201,29 +261,58 @@ paths:
               schema:
                 $ref: '#/components/schemas/Top'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/InvalidStatsQuery'
         '401':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/Unauthorized'
   /healthz:
     get:
-      summary: Is the process alive
+      tags: [Health]
+      operationId: health
+      summary: Check process health
       responses:
         '200':
           description: The process is alive.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [ok]}
+              example: {status: ok}
   /readyz:
     get:
-      summary: Can the service do its work now
+      tags: [Health]
+      operationId: readiness
+      summary: Check database readiness
       responses:
         '200':
-          description: The service and its databases are ready.
+          description: The service is ready and both databases are reachable.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [ready]}
+              example: {status: ready}
         '503':
-          description: Something that the service needs does not answer.
+          description: The service is starting, shutting down or unable to reach a database.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [unavailable]}
+              example: {status: unavailable}
 components:
   securitySchemes:
     bearer:
       type: http
       scheme: bearer
       bearerFormat: JWT
+      description: Paste only the access_token from POST /api/v1/auth/login.
   parameters:
     Code:
       name: code
@@ -246,15 +335,98 @@ components:
         type: string
         format: date-time
   responses:
-    Error:
-      description: The error.
+    InvalidCredentials:
+      description: The registration or login request is invalid.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+          example:
+            error: {code: validation_failed, message: email and password are required}
+    LoginFailed:
+      description: The email or password is incorrect.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: unauthorized, message: invalid email or password}
+    EmailTaken:
+      description: An account already uses this email.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: email_taken, message: email is already taken}
+    InvalidLink:
+      description: Check the target, alias and expiration date.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: validation_failed, message: target must be a valid HTTP or HTTPS URL}
+    AliasTaken:
+      description: The alias is already in use.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: alias_taken, message: alias is already taken}
+    InvalidPage:
+      description: The cursor or limit is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: validation_failed, message: invalid cursor}
+    InvalidStatsQuery:
+      description: Check the time window and query parameters.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: validation_failed, message: from must be earlier than to}
+    Unauthorized:
+      description: A valid bearer token is required.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: unauthorized, message: invalid token}
+    Forbidden:
+      description: The link belongs to a different account.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: forbidden, message: access to this link is forbidden}
+    NotFound:
+      description: The link does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: not_found, message: link not found}
+    Expired:
+      description: The link has expired.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: {code: expired, message: link has expired}
   schemas:
     Credentials:
       type: object
+      additionalProperties: false
       required: [email, password]
       properties:
         email:
@@ -262,8 +434,11 @@ components:
           example: ann@example.com
         password:
           type: string
+          format: password
+          writeOnly: true
           minLength: 8
           maxLength: 72
+          example: correct horse
     User:
       type: object
       properties:
@@ -284,17 +459,22 @@ components:
           description: Seconds until the token expires.
     CreateLink:
       type: object
+      additionalProperties: false
       required: [target]
       properties:
         target:
           type: string
+          description: An absolute HTTP or HTTPS URL.
           example: https://example.com/page
         alias:
           type: string
+          pattern: '^([A-Za-z0-9_-]{3,32})?$'
+          description: Omit or leave empty to generate a code. A custom alias must be unique. Reserved names include api, ws, healthz, readyz, metrics and admin.
           example: my-link
         expires_at:
           type: string
           format: date-time
+          description: A future RFC 3339 timestamp. Omit this field for a link without expiration.
     Link:
       type: object
       properties:
