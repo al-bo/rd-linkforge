@@ -7,6 +7,7 @@ import "time"
 // Click records one follow of a short link. Raw client addresses are never
 // carried; the transport edge hashes them into IPHash.
 type Click struct {
+	OwnerID   string // Used to route live events, omitted from stored documents.
 	Code      string
 	At        time.Time
 	IPHash    string

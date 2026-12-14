@@ -119,6 +119,7 @@ type Server struct {
 	isReady    func(context.Context) error
 	clicks     click.Ingester
 	statistic  click.Aggregator
+	live       *liveStream
 	hashKey    []byte
 	clock      func() time.Time
 	logger     *slog.Logger
@@ -180,6 +181,9 @@ func (s *Server) Handler() http.Handler {
 	})
 
 	s.registerDocs(router)
+	if s.live != nil {
+		router.Get(routeLive, s.handleLive)
+	}
 
 	router.Get(routeRedirect, s.handleRedirect)
 
@@ -268,22 +272,34 @@ func (s *Server) Addr() string {
 // context expires, it closes the remaining connections. Repeated calls are safe.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
+	if !s.closed && s.live != nil {
+		// net/http does not close hijacked WebSocket connections.
+		close(s.live.stop)
+		if s.live.active == 0 {
+			close(s.live.done)
+		}
+	}
 	s.closed = true
 	server, done := s.httpServer, s.serveDone
 	s.mu.Unlock()
 
-	if server == nil {
-		return nil
+	var err error
+	if server != nil {
+		err = server.Shutdown(ctx)
+		if err != nil {
+			if closeErr := server.Close(); closeErr != nil {
+				s.logger.ErrorContext(ctx, "rest: close connections", slog.Any("error", closeErr))
+			}
+		}
+		<-done
 	}
-
-	err := server.Shutdown(ctx)
-	if err != nil {
-		if closeErr := server.Close(); closeErr != nil {
-			s.logger.ErrorContext(ctx, "rest: close connections", slog.Any("error", closeErr))
+	if s.live != nil {
+		select {
+		case <-s.live.done:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-
-	<-done
 
 	return err
 }

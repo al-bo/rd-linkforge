@@ -1,4 +1,4 @@
-// Command linkforged serves the TCP resolver and the REST API.
+// Command linkforged serves the TCP resolver, REST API and live click stream.
 package main
 
 import (
@@ -152,7 +152,8 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 
 	accounts := auth.NewService(userStore, tokens)
 	counters := click.NewCounters()
-	pipeline := click.NewPipeline(clickStore, click.WithSink(counters))
+	live := click.NewHub()
+	pipeline := click.NewPipeline(clickStore, click.WithSink(storedClicks{counters, live}))
 	pipeline.Start()
 
 	mac := hmac.New(sha256.New, []byte(cfg.JWTSecret))
@@ -172,6 +173,7 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 		rest.WithAccounts(accounts),
 		rest.WithIngester(pipeline),
 		rest.WithAggregator(counters),
+		rest.WithPublisher(live),
 		rest.WithIPHashKey(ipHashKey),
 		rest.WithLogger(logger),
 		rest.WithReadiness(func(ctx context.Context) error {
@@ -191,6 +193,7 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 			stopErr = errors.Join(stopErr, servers[i].Shutdown(shutdownCtx))
 		}
 		stopErr = errors.Join(stopErr, pipeline.Shutdown(shutdownCtx))
+		live.Close()
 		counters.Close()
 		return stopErr
 	}
@@ -206,6 +209,19 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 
 	<-ctx.Done()
 	return 0
+}
+
+// Both consumers see the same batches, only after MongoDB accepts them.
+type storedClicks struct {
+	counters click.BatchSink
+	live     click.Publisher
+}
+
+func (s storedClicks) Add(batch []click.Click) {
+	s.counters.Add(batch)
+	for _, event := range batch {
+		s.live.Publish(event)
+	}
 }
 
 func shutdown(stopApp, disconnectMongo func(context.Context) error) error {

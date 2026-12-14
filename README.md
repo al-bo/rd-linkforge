@@ -1,12 +1,12 @@
 # Linkforge
 
-A URL shortener with planned real-time click analytics, built incrementally as the course project for **Golang for developers**.
+A URL shortener with live click analytics, built incrementally as the course project for **Golang for developers**.
 
 The design is specified in the project TDD. The repository contains a REST API, a TCP resolver, an operator CLI, the domain service, PostgreSQL and MongoDB adapters, and reusable libraries, alongside contracts for later milestones.
 
 ## Current state
 
-Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the REST API on port 8080. Both use the same link service and LRU cache. PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
+Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the REST API and [WebSocket stream](#live-clicks) on port 8080. TCP and HTTP share the same link service and LRU cache. PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
 
 - `internal/base62` provides encoding, recursive encoding, padding, and decoding with overflow checks.
 - `link.Service` implements `Shortener`: it creates links with generated codes or custom aliases, resolves links while checking expiry, lists an owner's links with cursor pagination, and checks ownership before deletion.
@@ -38,6 +38,7 @@ The REST API supports registration, JWT login, link management, redirects and cl
 - Only `Shutdown` closes the queue: it stops new submissions, then waits for workers to drain the queue and flush their final batches.
 - If its context expires, `Shutdown` cancels the pipeline's write context; repeated calls wait for the same worker completion.
 - Close `Counters` after the pipeline finishes; `Close` signals the owner goroutine and waits for it to exit.
+- Each WebSocket has a single reader and a handler that writes events. Shutdown stops new subscriptions and waits for pending and authenticated connections to close. The daemon drains the pipeline before closing the click hub and counters.
 - `LRU` protects its map and list with one `sync.Mutex` in every method, including `Get`, `Len`, and `Keys`.
 - `Service.Resolve`, `List`, and `Delete` support concurrent calls when the store, cache, and clock do. `Shorten` also supports concurrent calls when a concurrency-safe generator is configured; calls without that option must be serialized because they share the original ID counter.
 - `shortid.CodeGenerator.Next` holds one mutex while reading random bytes and updating its counter. A generator must not be copied after first use.
@@ -199,6 +200,42 @@ Expand an operation, select **Try it out**, edit the request and click **Execute
 4. In `POST /api/v1/links`, run **Generate a short code** and **Choose a custom alias**. Both return `201` when the alias is free. Repeat the alias for `409 alias_taken` or choose **Invalid target (400)** for `400 validation_failed`.
 5. Open the short link in another tab to record a click. After the batch is saved, use its code in `GET /api/v1/links/{code}/stats`. To inspect the redirect itself, run `curl -i http://localhost:8080/go-docs` with your code. The browser follows redirects and can block external destinations.
 
+## Live clicks
+
+Connect to `ws://localhost:8080/ws/live` on the same server as the REST API. Use WSS over HTTPS. Browser requests must come from the same origin. The endpoint rejects query parameters.
+
+1. Log in through [Swagger UI](#swagger-ui), copy the raw `access_token` and create a short link.
+2. Open [the local service](http://localhost:8080/healthz) in a browser. Run this snippet in that page's developer console and paste the token into the prompt.
+
+```js
+function subscribe(token) {
+  const socket = new WebSocket("/ws/live");
+  socket.addEventListener("open", () => {
+    socket.send(JSON.stringify({ Authorization: "Bearer " + token }));
+  }, { once: true });
+  socket.onmessage = event => console.log(JSON.parse(event.data));
+  socket.onclose = event => console.log("Closed", event.code, event.reason);
+  return socket;
+}
+const live = subscribe(prompt("Access token"));
+```
+
+3. Wait for `{"type":"ready"}`. Open your short link in another tab. The console should show one event such as `{"code":"go-docs","at":"2026-12-13T15:20:00Z"}`. Call `live.close()` to unsubscribe.
+
+### Protocol
+
+The first text message must be a JSON object containing only `{"Authorization":"Bearer <access_token>"}`. Send it within five seconds of opening the socket. The server verifies the JWT, subscribes to the subject's links, then sends the ready message. HTTP headers alone cannot authorize a subscription. After that, the client only receives events and handles WebSocket control frames.
+
+| Close code | Meaning |
+|---|---|
+| `1008` | Missing, malformed, invalid or expired credentials, or another application message after authentication |
+| `1009` | Message exceeds 4 KiB |
+| `1001` | Server shutdown or stream closure |
+
+After a token expires, log in again and open a new socket. The server accepts up to 512 connections, including at most 32 awaiting authentication. It returns HTTP 503 before upgrading when a limit is reached.
+
+The [hub](internal/click/hub.go) delivers successful redirects after MongoDB accepts the batch, typically within about a second plus storage time. Each subscription has a 64-event buffer. A full buffer drops new events for that subscriber only. Delivery is local to the process and reconnecting does not replay missed events. Use the REST statistics to refresh counts.
+
 ## Private images in GitHub Container Registry
 
 After a pull request is merged into `main`, the resulting push runs CI. Once both `check` and `lint` succeed, the `publish` job builds and pushes `ghcr.io/al-bo/linkforged:latest` and `ghcr.io/al-bo/linkforged:sha-<full-commit-SHA>`. Direct pushes to `main` also publish; pull requests and manual CI runs do not. Newer runs on the same ref cancel older runs so an outdated build does not publish after a newer one.
@@ -249,14 +286,14 @@ internal/                   application code
   click/    Ingester        non-blocking submission from the hot path  M5
             Store           append-only raw event persistence          M7
             Aggregator      time series and top-N queries              M5
-            Publisher       fan-out to live WebSocket subscribers      M9
+            Publisher, Hub  per-owner WebSocket subscriptions          M9
   auth/     Issuer          access token minting                       M8
             Verifier        token validation for middleware            M8
             User            account model with database-assigned UUID  M7
             UserStore       account persistence                        M7
   transport/Server          uniform listener lifecycle                 M6 / M8
   transport/tcp/            TCP resolver and graceful shutdown         M6
-  transport/rest/           REST API, redirects and readiness checks   M8
+  transport/rest/           REST API, redirects and live clicks        M8 / M9
   config/   Loader          environment-only configuration             M3
   linkio/                   text input, JSON Lines storage, CSV export M3
   observability/Metrics     counters and histograms                    M10
