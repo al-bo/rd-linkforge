@@ -6,6 +6,7 @@ const (
 	routeRedirect  = "/{code}"
 	routeOpenAPI   = "/openapi.yaml"
 	routeDocs      = "/docs/"
+	routeApp       = "/app/"
 	routeLive      = "/ws/live"
 	routeRegister  = "/auth/register"
 	routeLogin     = "/auth/login"

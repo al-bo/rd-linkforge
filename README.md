@@ -6,7 +6,7 @@ The design is specified in the project TDD. The repository contains a REST API, 
 
 ## Current state
 
-Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the REST API and [WebSocket stream](#live-clicks) on port 8080. TCP and HTTP share the same link service and LRU cache. PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
+Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the [web dashboard](#web-dashboard), REST API and [WebSocket stream](#live-clicks) on port 8080. TCP and HTTP share the same link service and LRU cache. PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
 
 - `internal/base62` provides encoding, recursive encoding, padding, and decoding with overflow checks.
 - `link.Service` implements `Shortener`: it creates links with generated codes or custom aliases, resolves links while checking expiry, lists an owner's links with cursor pagination, and checks ownership before deletion.
@@ -187,6 +187,18 @@ docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -a -q app)"
 Both TCP lookups should print `https://go.dev`. The HTTP request to `/hello1` should return a 302 redirect to the same URL. Compose allows 20 seconds after SIGTERM so the daemon can finish requests and flush queued clicks to MongoDB. Look for `stopped` and exit code 0.
 
 Run `docker compose stop` to keep the containers and data for another session. To delete the demo containers and their database volumes, run `docker compose down -v`.
+
+## Web dashboard
+
+Run `docker compose up -d --build --wait` and open [Linkforge](http://localhost:8080/app/). The root path redirects to `/app/`. The path `/app` remains available as a short link.
+
+Select **Sign up** to register and sign in automatically, or **Sign in** to use an existing account. The browser keeps your email and access token in the tab’s `sessionStorage`. Sign out from the account menu to clear them. When the token expires, sign in again.
+
+- **Links** lets you create a short link with an optional alias and expiration time, search and filter your links, copy a URL or delete a link. Enter expiration dates in local time.
+- **Live clicks** displays up to 100 recent events received over the authenticated WebSocket since you opened the page. Open a short link in a new tab to try it. The dashboard reconnects automatically. Events missed during a disconnect are not replayed.
+- **Analytics** shows clicks for one or all of your active links and ranks your top five. Choose 24 hours, 7 days or 30 days. Intervals use UTC and include the current hour or day. Counts come from the in-memory statistics API and reset when the server restarts.
+
+Go embeds the [dashboard files](internal/transport/rest/ui), including [Alpine.js CSP](https://alpinejs.dev/advanced/csp) (`@alpinejs/csp` 3.17.6) and [Manrope](https://fontsource.org/fonts/manrope) (`@fontsource-variable/manrope` 5.3.2). The app serves all assets locally. Rebuild the Go binary after editing these files. No frontend build step is required.
 
 ## Swagger UI
 

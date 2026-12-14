@@ -11,10 +11,10 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-//go:embed openapi.yaml
+//go:embed openapi.yaml ui
 //go:embed docs/index.html docs/init.js docs/swagger-ui/*.gz
 //go:embed docs/swagger-ui/LICENSE docs/swagger-ui/NOTICE docs/swagger-ui/swagger-ui-bundle.js.LICENSE
-var docsFS embed.FS
+var webFS embed.FS
 
 func (s *Server) registerDocs(router chi.Router) {
 	router.Get(routeOpenAPI, s.handleOpenAPI)
@@ -23,18 +23,18 @@ func (s *Server) registerDocs(router chi.Router) {
 	router.Get(routeDocs, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		http.ServeFileFS(w, r, docsFS, "docs/index.html")
+		http.ServeFileFS(w, r, webFS, "docs/index.html")
 	})
-	router.Get(routeDocs+"init.js", docsFile("docs/init.js"))
-	router.Get(routeDocs+"LICENSE", docsFile("docs/swagger-ui/LICENSE"))
-	router.Get(routeDocs+"NOTICE", docsFile("docs/swagger-ui/NOTICE"))
-	router.Get(routeDocs+"swagger-ui-bundle.js.LICENSE.txt", docsFile("docs/swagger-ui/swagger-ui-bundle.js.LICENSE"))
+	router.Get(routeDocs+"init.js", webFile("docs/init.js"))
+	router.Get(routeDocs+"LICENSE", webFile("docs/swagger-ui/LICENSE"))
+	router.Get(routeDocs+"NOTICE", webFile("docs/swagger-ui/NOTICE"))
+	router.Get(routeDocs+"swagger-ui-bundle.js.LICENSE.txt", webFile("docs/swagger-ui/swagger-ui-bundle.js.LICENSE"))
 	router.Get(routeDocs+"swagger-ui.css", s.swaggerAsset("swagger-ui.css", "text/css"))
 	router.Get(routeDocs+"swagger-ui-bundle.js", s.swaggerAsset("swagger-ui-bundle.js", "text/javascript"))
 }
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
-	spec, err := docsFS.Open("openapi.yaml")
+	spec, err := webFS.Open("openapi.yaml")
 	if err != nil {
 		s.logger.ErrorContext(r.Context(), "open OpenAPI document", slog.Any("error", err))
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")
@@ -48,9 +48,9 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func docsFile(path string) http.HandlerFunc {
+func webFile(path string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, docsFS, path)
+		http.ServeFileFS(w, r, webFS, path)
 	}
 }
 
@@ -63,12 +63,12 @@ func (s *Server) swaggerAsset(name, contentType string) http.HandlerFunc {
 		for encoding := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
 			if strings.EqualFold(strings.TrimSpace(encoding), "gzip") {
 				w.Header().Set("Content-Encoding", "gzip")
-				http.ServeFileFS(w, r, docsFS, path)
+				http.ServeFileFS(w, r, webFS, path)
 				return
 			}
 		}
 
-		file, err := docsFS.Open(path)
+		file, err := webFS.Open(path)
 		if err != nil {
 			s.logger.ErrorContext(r.Context(), "open Swagger UI asset", slog.Any("error", err))
 			writeError(w, http.StatusInternalServerError, "internal", "internal error")

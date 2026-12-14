@@ -181,6 +181,7 @@ func (s *Server) Handler() http.Handler {
 	})
 
 	s.registerDocs(router)
+	registerUI(router)
 	if s.live != nil {
 		router.Get(routeLive, s.handleLive)
 	}
