@@ -1,9 +1,12 @@
-// Command linkforged serves a JSON Lines link database over TCP.
+// Command linkforged serves the TCP resolver and the REST API.
 package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,21 +16,31 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/al-bo/rd-linkforge/internal/auth"
+	"github.com/al-bo/rd-linkforge/internal/click"
 	"github.com/al-bo/rd-linkforge/internal/config"
 	"github.com/al-bo/rd-linkforge/internal/link"
+	"github.com/al-bo/rd-linkforge/internal/store/mongodb"
 	"github.com/al-bo/rd-linkforge/internal/store/postgres"
 	"github.com/al-bo/rd-linkforge/internal/transport"
+	"github.com/al-bo/rd-linkforge/internal/transport/rest"
 	"github.com/al-bo/rd-linkforge/internal/transport/tcp"
 	"github.com/al-bo/rd-linkforge/pkg/cache"
 	"github.com/al-bo/rd-linkforge/pkg/shortid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // EnvLoader reads configuration values. Each run calls it synchronously;
 // callers sharing it across runs must provide a concurrency-safe function.
 type EnvLoader = func(string) (string, bool)
 
-const shutdownTimeout = 15 * time.Second
+const (
+	shutdownTimeout = 15 * time.Second
+	cacheTTL        = 5 * time.Minute
+	tokenTTL        = 15 * time.Minute
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -36,7 +49,7 @@ func main() {
 	os.Exit(code)
 }
 
-func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) int {
+func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (exitCode int) {
 	if env == nil {
 		env = os.LookupEnv
 	}
@@ -72,7 +85,12 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		logger.ErrorContext(ctx, "connect to postgres: invalid connection configuration")
 		return 1
 	}
-	defer pool.Close()
+	defer func() {
+		pool.Close()
+		if exitCode == 0 {
+			logger.Info("stopped")
+		}
+	}()
 
 	pingErr := pool.Ping(ctx)
 
@@ -88,8 +106,31 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		return 1
 	}
 
-	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize)
+	mongoClient, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURI))
+	if err != nil {
+		logger.ErrorContext(ctx, "connect to mongodb: invalid connection configuration")
+		return 1
+	}
+	var stopApp func(context.Context) error
+	defer func() {
+		if err := shutdown(stopApp, mongoClient.Disconnect); err != nil {
+			logger.ErrorContext(ctx, "shutdown:", slog.Any("error", err))
+			exitCode = 1
+		}
+	}()
 
+	if err := mongoClient.Ping(ctx, nil); err != nil {
+		logger.ErrorContext(ctx, "connect to mongodb: ping failed")
+		return 1
+	}
+
+	clickStore := mongodb.NewClickStore(mongoClient.Database("linkforge"))
+	if err := clickStore.EnsureIndexes(ctx); err != nil {
+		logger.ErrorContext(ctx, "connect to mongodb: ensure indexes failed")
+		return 1
+	}
+
+	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize, cache.WithTTL(cacheTTL))
 	if err != nil {
 		logger.ErrorContext(ctx, "cache failed:", slog.Any("error", err))
 		return 1
@@ -101,38 +142,83 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) in
 		link.WithCodeGenerator(shortid.NewCodeGenerator(rand.Reader)),
 	)
 
-	var srv transport.Server = tcp.NewServer(
+	tokens, err := auth.NewTokens([]byte(cfg.JWTSecret), tokenTTL)
+	if err != nil {
+		logger.ErrorContext(ctx, "jwt failed:", slog.Any("error", err))
+		return 1
+	}
+
+	userStore := postgres.NewUserStore(pool)
+
+	accounts := auth.NewService(userStore, tokens)
+	counters := click.NewCounters()
+	pipeline := click.NewPipeline(clickStore, click.WithSink(counters))
+	pipeline.Start()
+
+	mac := hmac.New(sha256.New, []byte(cfg.JWTSecret))
+	mac.Write([]byte("ip-hash"))
+	ipHashKey := mac.Sum(nil)
+
+	tcpServer := tcp.NewServer(
 		cfg.TCPAddr,
 		service,
 		tcp.WithLogger(logger),
 	)
 
-	startErr := srv.Start(context.Background())
+	restServer := rest.NewServer(
+		cfg.HTTPAddr,
+		service,
+		rest.WithVerifier(tokens),
+		rest.WithAccounts(accounts),
+		rest.WithIngester(pipeline),
+		rest.WithAggregator(counters),
+		rest.WithIPHashKey(ipHashKey),
+		rest.WithLogger(logger),
+		rest.WithReadiness(func(ctx context.Context) error {
+			return errors.Join(
+				pool.Ping(ctx),
+				mongoClient.Ping(ctx, nil),
+			)
+		}),
+	)
 
-	if startErr != nil {
-		logger.ErrorContext(ctx, "start resolver:", slog.Any("error", startErr))
-		return 1
+	servers := []transport.Server{tcpServer, restServer}
+	started := 0
+	stopApp = func(shutdownCtx context.Context) error {
+		// Stop HTTP first so no new clicks arrive while the pipeline drains.
+		var stopErr error
+		for i := started - 1; i >= 0; i-- {
+			stopErr = errors.Join(stopErr, servers[i].Shutdown(shutdownCtx))
+		}
+		stopErr = errors.Join(stopErr, pipeline.Shutdown(shutdownCtx))
+		counters.Close()
+		return stopErr
 	}
 
-	logger.Info("resolver started",
-		"addr", srv.Addr(),
-	)
+	for _, srv := range servers {
+		if err := srv.Start(context.Background()); err != nil {
+			logger.ErrorContext(ctx, "start listener:", slog.Any("error", err))
+			return 1
+		}
+		started++
+		logger.Info("listening", "addr", srv.Addr())
+	}
 
 	<-ctx.Done()
-
-	shutdownCtx, cancel := context.WithTimeout(
-		context.Background(),
-		shutdownTimeout,
-	)
-	defer cancel()
-	shutDownErr := srv.Shutdown(shutdownCtx)
-
-	if shutDownErr != nil {
-		logger.ErrorContext(shutdownCtx, "stop resolver:", slog.Any("error", shutDownErr))
-
-		return 1
-	}
-
-	logger.Info("resolver stopped")
 	return 0
+}
+
+func shutdown(stopApp, disconnectMongo func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	var stopErr error
+	if stopApp != nil {
+		stopErr = stopApp(ctx)
+	}
+	if err := disconnectMongo(ctx); err != nil {
+		// Driver errors can include the connection URI.
+		stopErr = errors.Join(stopErr, errors.New("disconnect from mongodb: failed"))
+	}
+	return stopErr
 }

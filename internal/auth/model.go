@@ -13,22 +13,22 @@ type User struct {
 	CreatedAt    time.Time
 }
 
-// Credentials is a login attempt.
+// Credentials is a login attempt. It is safe for concurrent read-only use.
 type Credentials struct {
 	Email    string
 	Password string
 }
 
-// Claims is the verified content of an access token.
+// Claims is the verified content of an access token. It is safe for concurrent
+// read-only use.
 type Claims struct {
 	UserID    string
-	Email     string
-	IssuedAt  time.Time
 	ExpiresAt time.Time
 }
 
-// Token is an issued access token and its expiry.
+// Token is an issued access token and its expiry. It is safe for concurrent
+// read-only use.
 type Token struct {
-	AccessToken string
-	ExpiresAt   time.Time
+	Value     string
+	ExpiresAt time.Time
 }

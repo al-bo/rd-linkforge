@@ -2,11 +2,11 @@
 
 A URL shortener with planned real-time click analytics, built incrementally as the course project for **Golang for developers**.
 
-The design is specified in the project TDD. The repository contains a TCP resolver, an operator CLI, the domain service, PostgreSQL and MongoDB adapters, and reusable libraries, alongside contracts for later milestones.
+The design is specified in the project TDD. The repository contains a REST API, a TCP resolver, an operator CLI, the domain service, PostgreSQL and MongoDB adapters, and reusable libraries, alongside contracts for later milestones.
 
 ## Current state
 
-Homework 7 persists links and users in PostgreSQL and provides a MongoDB store for click events. `linkforged` connects to PostgreSQL, checks the connection, applies the embedded SQL schema, and resolves codes through a concurrent LRU cache. Docker Compose starts both databases and the TCP service; Ctrl+C or SIGTERM shuts the service down and closes its connection pool.
+Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the REST API on port 8080. Both use the same link service and LRU cache. PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
 
 - `internal/base62` provides encoding, recursive encoding, padding, and decoding with overflow checks.
 - `link.Service` implements `Shortener`: it creates links with generated codes or custom aliases, resolves links while checking expiry, lists an owner's links with cursor pagination, and checks ownership before deletion.
@@ -27,7 +27,7 @@ Homework 7 persists links and users in PostgreSQL and provides a MongoDB store f
 
 Tests cover real database operations, concurrent code generation, the TCP protocol and shutdown, both commands, the click pipeline, data structures, cache integration, and earlier homework regressions. See [Validation](#validation), [Complexity](#complexity), and [Benchmarks](#benchmarks).
 
-The original interfaces and `Noop*` implementations remain in place. The TCP daemon resolves links from PostgreSQL on cache misses. HTTP and connecting the click pipeline to MongoDB arrive in Homework 8; registration and authentication belong to the final project. The `linkctl import` and `export` commands continue to operate on JSON Lines files independently of the daemon's PostgreSQL data.
+The REST API supports registration, JWT login, link management, redirects and click statistics. Restarting the app resets the in-memory counters while stored click events remain in MongoDB. The `linkctl import` and `export` commands operate on JSON Lines files independently of the daemon's PostgreSQL data.
 
 ## Concurrency
 
@@ -62,7 +62,7 @@ docker compose up -d --build --wait
 
 ## Environment configuration
 
-`linkforged` and `linkctl config` validate configuration from the environment. Values are trimmed; unset, empty, and whitespace-only variables use the defaults below. Required values have no default. The daemon uses `LF_PG_DSN` for PostgreSQL; `LF_MONGO_URI` and `LF_JWT_SECRET` remain required for later milestones, but the daemon does not connect to MongoDB or issue tokens yet.
+`linkforged` and `linkctl config` validate configuration from the environment. Values are trimmed. Unset, empty, and whitespace-only variables use the defaults below. Compose supplies both database addresses and a demo JWT secret for local development.
 
 | Variable | Default | Validation |
 |---|---|---|
@@ -70,7 +70,7 @@ docker compose up -d --build --wait
 | `LF_ADMIN_ADDR` | `127.0.0.1:6060` | `host:port`; numeric port from 1 to 65535 |
 | `LF_TCP_ADDR` | `:7070` | `host:port`; numeric port from 1 to 65535 |
 | `LF_PG_DSN` | Required | Nonempty in config; the daemon then parses it and checks the connection |
-| `LF_MONGO_URI` | Required | Nonempty; no connection or URI parsing |
+| `LF_MONGO_URI` | Required | The daemon connects to MongoDB, pings it and creates missing click indexes |
 | `LF_JWT_SECRET` | Required | At least 32 bytes after trimming |
 | `LF_CACHE_SIZE` | `100000` | Positive integer |
 | `LF_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`, case-insensitive |
@@ -126,7 +126,7 @@ go run -ldflags '-X main.version=1.0.0' ./cmd/linkctl version
 
 ## Running the resolver locally
 
-Start the databases, then run the daemon in your terminal. Use this local daemon or the Compose app in the next section; both use port 7070 by default.
+Start the databases, then run the daemon in your terminal. The local daemon and the Compose app use the same ports (7070 and 8080), so run one at a time.
 
 ```bash
 docker compose up -d --wait postgres mongo
@@ -136,7 +136,7 @@ export LF_JWT_SECRET=0123456789abcdef0123456789abcdef
 go run ./cmd/linkforged
 ```
 
-After the daemon logs `resolver started`, insert a demonstration link and resolve it from another terminal:
+After the daemon logs `listening` for both ports, insert a demonstration link and resolve it from another terminal.
 
 ```bash
 docker compose exec postgres psql -U postgres -d linkforge -c \
@@ -148,7 +148,7 @@ The lookup prints `https://go.dev`. Use `-addr HOST:PORT` before the code to sel
 
 `linkforged` accepts no arguments: passing `-db` or any other argument exits 2. Invalid configuration, a failed PostgreSQL connection, or a failed migration exits 1. Connection and migration errors use the prefixes `connect to postgres:` and `migrate:`; DSNs and passwords are omitted from logs.
 
-The daemon writes JSON logs to stderr. Ctrl+C or SIGTERM starts shutdown with a separate 15-second timeout. Active requests keep their context until they finish or this deadline expires; success logs `resolver stopped` and exits 0.
+The daemon writes JSON logs to stderr. Ctrl+C or SIGTERM starts a 15-second shutdown window for the two servers and the click pipeline. A clean shutdown logs `stopped` and exits 0.
 
 ## TCP resolver and Docker
 
@@ -162,27 +162,30 @@ Requests and replies end in `\n`; `\r\n` is accepted, command names are case-sen
 
 Invalid commands return `ERR bad_request` and keep the connection open; unexpected resolver errors return `ERR internal`. Requests exceeding 4,096 bytes including the newline return `ERR line_too_long` and close the connection.
 
-The Dockerfile builds with Go 1.25, `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"`. The final `gcr.io/distroless/static-debian13:nonroot` image includes CA certificates and time zone data, runs as UID/GID `65532:65532`, exposes port 7070, and uses exec-form `ENTRYPOINT ["/linkforged"]`. `.dockerignore` excludes Git metadata, local credentials, and database files.
+The Dockerfile builds with Go 1.25, `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"`. The final `gcr.io/distroless/static-debian13:nonroot` image runs as UID/GID `65532:65532`, exposes ports 7070 and 8080, and uses exec-form `ENTRYPOINT ["/linkforged"]`.
 
-Compose waits for the PostgreSQL and MongoDB health checks before starting the app. Within its network, the databases are reached by the service names `postgres` and `mongo`. The app applies its PostgreSQL schema on startup and uses `crypto/rand.Reader` for code generation.
+Compose waits for the `postgres` and `mongo` health checks before starting `app`. On the host, use `localhost:7070` for TCP and `http://localhost:8080` for HTTP. The [readiness endpoint](http://localhost:8080/readyz) returns 200 when both databases respond and 503 if either check fails. The [OpenAPI document](http://localhost:8080/openapi.yaml) lists the HTTP routes.
 
 ```bash
 docker compose up -d --build --wait
 docker compose logs app
+curl -fsS --retry 5 --retry-connrefused http://localhost:8080/readyz
+curl -fsS http://localhost:8080/openapi.yaml
 docker compose exec postgres psql -U postgres -d linkforge -c \
   "INSERT INTO links (code, target_url, owner_id) VALUES ('hello1', 'https://go.dev', 'u1') ON CONFLICT (code) DO NOTHING;"
 go run ./cmd/linkctl resolve hello1
+curl -i http://localhost:8080/hello1
 docker compose restart app
+curl -fsS --retry 5 --retry-connrefused http://localhost:8080/readyz
 go run ./cmd/linkctl resolve hello1
 docker compose stop app
 docker compose logs app
 docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -a -q app)"
-docker compose down -v
 ```
 
-Both lookups should return `https://go.dev`: restarting the app preserves the PostgreSQL row. `docker compose stop app` sends SIGTERM; the service stops accepting connections, wakes idle readers, and lets active commands finish before closing its pool. A successful shutdown logs `resolver stopped` and exits 0. `docker compose down -v` removes the local demo containers and database volumes.
+Both TCP lookups should print `https://go.dev`. The HTTP request to `/hello1` should return a 302 redirect to the same URL. Compose allows 20 seconds after SIGTERM so the daemon can finish requests and flush queued clicks to MongoDB. Look for `stopped` and exit code 0.
 
-Validated on 2026-12-02 with Docker Desktop on `linux/arm64`: both modules built with Go 1.25.14, all three Compose services started, and `linkctl resolve hello1` returned the same target before and after an app restart. Stopping the app took about 0.34 seconds, logged `resolver stopped`, and returned exit code 0. Verification used a separate Compose project with dynamically assigned loopback ports; the checked-in Compose file uses ports 5432, 27017, and 7070.
+Run `docker compose stop` to keep the containers and data for another session. To delete the demo containers and their database volumes, run `docker compose down -v`.
 
 ## Private images in GitHub Container Registry
 
@@ -206,10 +209,10 @@ The published image uses the same environment variables and TCP port as the Comp
 ```
 cmd/
   linkctl/                  import, export, config, version, resolve
-  linkforged/               TCP service, JSON logs, signal handling
+  linkforged/               TCP resolver, REST API, JSON logs, signal handling
 
 Dockerfile                  multi-stage non-root service image
-compose.yaml                PostgreSQL, MongoDB, and the TCP service
+compose.yaml                PostgreSQL, MongoDB, and the TCP/HTTP service
 .dockerignore               exclude Git metadata, credentials, local data
 
 pkg/                        reusable libraries — a separate Go module
@@ -235,12 +238,13 @@ internal/                   application code
             Store           append-only raw event persistence          M7
             Aggregator      time series and top-N queries              M5
             Publisher       fan-out to live WebSocket subscribers      M9
-  auth/     Issuer          access token minting                       M9
-            Verifier        token validation for middleware            M9
+  auth/     Issuer          access token minting                       M8
+            Verifier        token validation for middleware            M8
             User            account model with database-assigned UUID  M7
             UserStore       account persistence                        M7
   transport/Server          uniform listener lifecycle                 M6 / M8
   transport/tcp/            TCP resolver and graceful shutdown         M6
+  transport/rest/           REST API, redirects and readiness checks   M8
   config/   Loader          environment-only configuration             M3
   linkio/                   text input, JSON Lines storage, CSV export M3
   observability/Metrics     counters and histograms                    M10
@@ -340,7 +344,7 @@ The LRU hit performs no allocations. With a shared traversal buffer, the trie no
 
 ## Validation
 
-Run the Homework 7 checks and earlier regressions from the repository root. Use disposable local databases: the supplied PostgreSQL store tests truncate `links` and `users` and reset their IDs.
+Run the checks from the repository root against disposable databases. The tests truncate `links` and `users`, reset their IDs and drop the MongoDB `clicks` collection.
 
 ```bash
 docker compose up -d --wait postgres mongo
@@ -366,9 +370,9 @@ Coverage measured on 2026-12-02 with Go 1.27.2 using `go test -race -count=1 -co
 | `internal/transport/tcp` | 80% | 91.1% |
 | `cmd/linkctl` | 70% | 90.4% |
 
-The supplied 19 store tests run against real databases and cover assigned IDs, uniqueness, concurrent inserts, pagination, cancellation, click time windows, and indexes. The daemon tests cover rejected arguments, invalid configuration and DSNs, refused connections, failed migrations, occupied ports, credential redaction, and a complete lifecycle with eight concurrent clients. Its integration tests create and remove a separate PostgreSQL schema for each test.
+The store tests run against real databases and cover assigned IDs, uniqueness, concurrent inserts, pagination, cancellation, click time windows and indexes. The daemon integration test waits for two `listening` messages, exercises the REST API and TCP resolver, then checks that three redirect clicks reached MongoDB after shutdown.
 
-Startup is synchronized through a concurrency-safe JSON log writer; cancellation must return exit code 0, close an idle connection, log `resolver stopped`, and release the port. The lifecycle test resolves a link, deletes its database row, and resolves it again to prove that the cache serves subsequent requests. Service tests cover generator errors, aliases, retry limits, and store-assigned IDs, including 512 `Shorten` calls across 32 goroutines; the shared-generator test checks 2,048 unique codes with identical random bytes under `-race`.
+Service tests cover generator errors, aliases, retry limits, and store-assigned IDs, including 512 `Shorten` calls across 32 goroutines. The shared-generator test checks 2,048 unique codes with identical random bytes under `-race`.
 
 The resolver client tests use a real TCP server for successful, missing, expired, and failed lookups. They also check invalid arguments, unavailable servers, response parsing, and interruption of a blocked read by a 100-millisecond parent deadline. The supplied `internal/transport/tcp/hw6_test.go` remains unchanged.
 
