@@ -14,21 +14,23 @@ import (
 	"github.com/al-bo/rd-linkforge/internal/store"
 )
 
-func runImport(ctx context.Context, args []string, logger *slog.Logger, stdout, stderr io.Writer) int {
+func runImport(ctx context.Context, args []string, env EnvLoader, logger *slog.Logger, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("import", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	inPath := flags.String("in", "", "Path to source file (required)")
-	dbPath := flags.String("db", "", "Path to database (required)")
+	dbPath := flags.String("db", "", "Local JSON Lines database")
+	apiURL := flags.String("api", "", "Server URL, e.g. http://localhost:8080 (requires LF_ACCESS_TOKEN)")
 	flags.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: linkctl import -in FILE -db FILE\n\n flags:\n")
+		fmt.Fprintln(stderr, "Usage: linkctl import -in FILE (-db FILE | -api URL)")
 		flags.PrintDefaults()
 	}
 
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
-	if *inPath == "" || *dbPath == "" {
-		logger.ErrorContext(ctx, "flags -in and -db are required")
+	toFile, toAPI := *dbPath != "", *apiURL != ""
+	if *inPath == "" || toFile == toAPI {
+		logger.ErrorContext(ctx, "import requires -in and exactly one of -db or -api")
 		flags.Usage()
 		return 2
 	}
@@ -37,7 +39,19 @@ func runImport(ctx context.Context, args []string, logger *slog.Logger, stdout, 
 		return 2
 	}
 
-	logger.InfoContext(ctx, "import started", slog.String("in", *inPath), slog.String("db", *dbPath))
+	var api *importClient
+	if toAPI {
+		token, _ := env("LF_ACCESS_TOKEN")
+		client, err := newImportClient(*apiURL, token)
+		if err != nil {
+			logger.ErrorContext(ctx, "invalid API import settings", slog.Any("error", err))
+			return 2
+		}
+		api = client
+		logger.InfoContext(ctx, "import started", slog.String("mode", "api"))
+	} else {
+		logger.InfoContext(ctx, "import started", slog.String("in", *inPath), slog.String("db", *dbPath))
+	}
 	if err := ctx.Err(); err != nil {
 		logger.ErrorContext(ctx, "import canceled", slog.Any("error", err))
 		return 1
@@ -48,8 +62,14 @@ func runImport(ctx context.Context, args []string, logger *slog.Logger, stdout, 
 		return 1
 	}
 
-	db, err := linkio.LoadFile(*dbPath)
+	if api != nil {
+		return api.importTargets(ctx, targets, logger, stdout)
+	}
+	return importFile(ctx, targets, *dbPath, logger, stdout)
+}
 
+func importFile(ctx context.Context, targets []linkio.Target, dbPath string, logger *slog.Logger, stdout io.Writer) int {
+	db, err := linkio.LoadFile(dbPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		logger.ErrorContext(ctx, "load database failed", slog.Any("error", err))
 		return 1
@@ -97,7 +117,7 @@ func runImport(ctx context.Context, args []string, logger *slog.Logger, stdout, 
 		logger.ErrorContext(ctx, "import canceled", slog.Any("error", err))
 		return 1
 	}
-	saveErr := linkio.SaveFile(*dbPath, st.All())
+	saveErr := linkio.SaveFile(dbPath, st.All())
 
 	if saveErr != nil {
 		logger.ErrorContext(ctx, "save database failed", slog.Any("error", saveErr))

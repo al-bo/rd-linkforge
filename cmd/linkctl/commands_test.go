@@ -39,6 +39,7 @@ func TestCommandUsageErrors(t *testing.T) {
 	}{
 		{"no command", nil},
 		{"unknown command", []string{"unknown"}},
+		{"empty ping address", []string{"ping", "-addr", ""}},
 		{"import missing both flags", []string{"import"}},
 		{"import missing db", []string{"import", "-in", "input.txt"}},
 		{"import missing input", []string{"import", "-db", "db.jsonl"}},
@@ -62,7 +63,7 @@ func TestCommandUsageErrors(t *testing.T) {
 				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
 			}
 			if tc.name == "no command" || tc.name == "unknown command" {
-				if !strings.Contains(stderr, "Usage: linkctl <import|export|config|version|resolve> [arguments]") {
+				if !strings.Contains(stderr, "Usage: linkctl <import|export|config|version|resolve|ping> [arguments]") {
 					t.Errorf("top-level usage omits a command: %s", stderr)
 				}
 			}

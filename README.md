@@ -17,7 +17,7 @@ Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app 
 - Sentinel errors and `AliasError` support inspection with `errors.Is` and `errors.As`.
 - `internal/config` loads and validates environment variables, joins configuration errors, and redacts credentials in structured logs.
 - `internal/linkio` reads and writes JSON Lines and exports CSV with UTC timestamps and proper quoting.
-- `linkctl` provides `import`, `export`, `config`, `version`, and `resolve` commands. The JSON Lines file preserves links between CLI runs.
+- `linkctl` provides `import`, `export`, `config`, `version`, `ping` and `resolve` commands. Import links into the running service or keep them in a local JSON Lines file.
 - `internal/transport/tcp` implements `transport.Server`: one goroutine per connection, a 4,096-byte request limit, a 60-second idle timeout, and TCP keep-alive every 30 seconds.
 - `cache.LRU[K,V]` combines a map with `container/list` to keep a bounded cache in most-to-least-recently-used order.
 - `trie.Trie` indexes words by byte and returns prefix matches in ascending byte order, with an optional result limit.
@@ -27,7 +27,7 @@ Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app 
 
 Tests cover real database operations, concurrent code generation, the TCP protocol and shutdown, both commands, the click pipeline, data structures, cache integration, and earlier homework regressions. See [Validation](#validation), [Complexity](#complexity), and [Benchmarks](#benchmarks).
 
-The REST API supports registration, JWT login, link management, redirects and click statistics. Restarting the app resets the in-memory counters while stored click events remain in MongoDB. The `linkctl import` and `export` commands operate on JSON Lines files independently of the daemon's PostgreSQL data.
+The REST API supports registration, JWT login, link management, redirects and click statistics. Restarting the app resets the in-memory counters while stored click events remain in MongoDB. Links created by [API import](#import-into-the-running-service) appear in the owner's web dashboard and are available through the TCP resolver.
 
 ## Concurrency
 
@@ -87,11 +87,42 @@ go run ./cmd/linkctl config
 
 Success prints `config ok` to stdout. Configuration logs replace the three credentials with `[redacted]`. Invalid configuration returns all validation problems together and exit code 1. An invalid `LF_LOG_LEVEL` is a CLI usage error and returns code 2.
 
-The `import`, `export`, `version`, and `resolve` commands do not require database credentials or a JWT secret. They only read `LF_LOG_LEVEL` for logging. `resolve` chooses its server through `-addr`, not `LF_TCP_ADDR`.
+The `import`, `export`, `version`, `ping` and `resolve` commands work without database credentials or the JWT signing secret. They read `LF_LOG_LEVEL` for logging. Only `import -api` needs `LF_ACCESS_TOKEN`, the signed-in user's access token. Both TCP commands use `-addr` and default to `127.0.0.1:7070`.
 
 ## Import and export
 
-The input file contains one target URL per line. Blank lines and comments starting with `#` after trimming are skipped. Surrounding whitespace is removed from URLs. Both LF and CRLF line endings are supported, and the final line does not need a newline:
+The input file contains one target URL per line. Blank lines and comments starting with `#` after trimming are skipped. Surrounding whitespace is removed from URLs. Both LF and CRLF line endings are supported, and the final line does not need a newline. Choose exactly one destination, `-api` or `-db`.
+
+### Import into the running service
+
+Start Linkforge with `docker compose up -d --build --wait`. Sign in through [Swagger UI](#swagger-ui) using `POST /api/v1/auth/login` and copy the raw `access_token` value. In Bash or Zsh, run the following commands from the repository root. Paste the token without quotes or a `Bearer` prefix when prompted. The terminal hides your input.
+
+```bash
+go run ./cmd/linkctl ping
+printf 'https://go.dev/doc/\nhttps://example.org/\n' > demo-urls.txt
+printf 'Access token: '
+read -rs LF_ACCESS_TOKEN
+printf '\n'
+export LF_ACCESS_TOKEN
+go run ./cmd/linkctl import -in demo-urls.txt -api http://localhost:8080
+unset LF_ACCESS_TOKEN
+```
+
+Use the server origin for `-api`. Use HTTPS for remote servers. The command sends one authenticated `POST /api/v1/links` per target. A successful run prints the source line number and generated code for each link, followed by totals. For example, you might see
+
+```text
+line 1: k7D2mQ
+line 2: uP5r8V
+imported: 2
+failed: 0
+not attempted: 0
+```
+
+Run `go run ./cmd/linkctl resolve k7D2mQ` with the first code from your output. It should print `https://go.dev/doc/`. Look for the same links in **Links** in the dashboard or call `GET /api/v1/links` in Swagger UI while signed in as the same user.
+
+The CLI skips rejected targets and reports the input line on stderr. It stops on authentication failures, redirects, service errors, malformed responses or network failures. Each request has a ten-second timeout. Completed links remain in the service. If a response was lost, check the owner's link list before resuming to avoid duplicates. The CLI never retries a POST automatically. Any failed or unattempted target gives exit code 1. Invalid arguments or a missing token give exit code 2.
+
+### Local file import and export
 
 ```bash
 printf 'https://example.com\nhttps://go.dev\n' > urls.txt
@@ -106,7 +137,7 @@ imported: 2
 skipped: 0
 ```
 
-`links.jsonl` is the CLI's file storage: one JSON-encoded `link.Link` per line. Import loads existing links, assigns new IDs after the current maximum, and saves the complete list. A missing database file starts an empty database. Imported links belong to owner `cli`. To seed links for the TCP daemon, insert them into PostgreSQL as shown below.
+`links.jsonl` stores one JSON-encoded `link.Link` per line. Import loads existing links, assigns new IDs after the current maximum, and saves the complete list. A missing database file starts an empty database. Imported links belong to owner `cli`. This mode and CSV export work independently of the running service.
 
 Export writes CSV to stdout by default. To write a file instead:
 
@@ -137,7 +168,9 @@ export LF_JWT_SECRET=0123456789abcdef0123456789abcdef
 go run ./cmd/linkforged
 ```
 
-After the daemon logs `listening` for both ports, insert a demonstration link and resolve it from another terminal.
+After the daemon logs `listening` for both ports, run `go run ./cmd/linkctl ping` in another terminal. A successful check prints `PONG` and exits 0. The command exits 1 on a connection error, timeout or unexpected reply. Use `go run ./cmd/linkctl ping -addr HOST:PORT` for a different server.
+
+You can now [import links through the API](#import-into-the-running-service) or insert a demonstration link directly into PostgreSQL.
 
 ```bash
 docker compose exec postgres psql -U postgres -d linkforge -c \
@@ -170,6 +203,7 @@ Compose waits for the `postgres` and `mongo` health checks before starting `app`
 ```bash
 docker compose up -d --build --wait
 docker compose logs app
+go run ./cmd/linkctl ping
 curl -fsS --retry 5 --retry-connrefused http://localhost:8080/readyz
 curl -fsS http://localhost:8080/openapi.yaml
 docker compose exec postgres psql -U postgres -d linkforge -c \
@@ -269,7 +303,7 @@ The published image uses the same environment variables and TCP port as the Comp
 
 ```
 cmd/
-  linkctl/                  import, export, config, version, resolve
+  linkctl/                  import, export, config, version, resolve, ping
   linkforged/               TCP resolver, REST API, JSON logs, signal handling
 
 Dockerfile                  multi-stage non-root service image
@@ -421,21 +455,21 @@ env -u LF_TEST_PG_DSN -u LF_TEST_MONGO_URI go test -race ./...
 
 `make check build` runs vet, lint, tests with the race detector, and builds in both modules. `gofmt -l .` should produce no output. With both test variables set, the store skip count should be zero. Without those variables, database tests call `t.Skip` and the remaining tests still pass; CI uses this mode. The root module's `go test ./...` and `make cover` do not include the nested `pkg` module, so its coverage must be checked separately.
 
-Coverage measured on 2026-12-02 with Go 1.27.2 using `go test -race -count=1 -coverprofile=coverage.out ./...` against PostgreSQL 16 and MongoDB 7. All tests passed with no skips; the table includes the Homework 7 thresholds and the retained TCP/client thresholds:
+Coverage measured on 2026-12-15 with Go 1.27.2 using `go test -race -count=1 -p 1 -cover ./... ./pkg/...` against disposable PostgreSQL 16 and MongoDB 7 instances. All tests passed. The table includes the Homework 7 thresholds and the retained TCP and CLI thresholds.
 
 | Package | Minimum | Measured |
 |---|---:|---:|
 | `internal/store/postgres` | 80% | 87.9% |
 | `internal/store/mongodb` | 80% | 86.5% |
-| `cmd/linkforged` | 60% | 82.5% |
+| `cmd/linkforged` | 60% | 76.4% |
 | `internal/transport/tcp` | 80% | 91.1% |
-| `cmd/linkctl` | 70% | 90.4% |
+| `cmd/linkctl` | 70% | 91.1% |
 
 The store tests run against real databases and cover assigned IDs, uniqueness, concurrent inserts, pagination, cancellation, click time windows and indexes. The daemon integration test waits for two `listening` messages, exercises the REST API and TCP resolver, then checks that three redirect clicks reached MongoDB after shutdown.
 
 Service tests cover generator errors, aliases, retry limits, and store-assigned IDs, including 512 `Shorten` calls across 32 goroutines. The shared-generator test checks 2,048 unique codes with identical random bytes under `-race`.
 
-The resolver client tests use a real TCP server for successful, missing, expired, and failed lookups. They also check invalid arguments, unavailable servers, response parsing, and interruption of a blocked read by a 100-millisecond parent deadline. The supplied `internal/transport/tcp/hw6_test.go` remains unchanged.
+The resolver client tests cover `PING` and `RESOLVE`, invalid arguments, unavailable servers, unexpected responses and cancellation of blocked reads. The CLI integration test imports a file through the REST handler with a signed JWT, checks ownership through the API and resolves the same link over TCP. Other tests cover incomplete imports, cancellation, rejection of redirects and keeping tokens out of command output.
 
 Homework 4 requires at least 85% statement coverage in each new or extended library package. Recorded on 2026-11-15 with `cd pkg && go test -cover ./...`:
 
