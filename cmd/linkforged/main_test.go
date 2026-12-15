@@ -71,6 +71,7 @@ func testEnv(extra map[string]string) func(string) (string, bool) {
 		"LF_JWT_SECRET": "0123456789abcdef0123456789abcdef",
 		"LF_TCP_ADDR":   freeAddr(),
 		"LF_HTTP_ADDR":  freeAddr(),
+		"LF_ADMIN_ADDR": freeAddr(),
 	}
 	for k, v := range extra {
 		env[k] = v
@@ -141,7 +142,8 @@ func TestRunServesTheWholeService(t *testing.T) {
 	env := testEnv(map[string]string{"LF_PG_DSN": dsn, "LF_MONGO_URI": mongoURI})
 	httpAddr, _ := env("LF_HTTP_ADDR")
 	tcpAddr, _ := env("LF_TCP_ADDR")
-	logs := &logWatcher{needle: `"msg":"listening"`, want: 2, ready: make(chan struct{})}
+	adminAddr, _ := env("LF_ADMIN_ADDR")
+	logs := &logWatcher{needle: `"msg":"listening"`, want: 3, ready: make(chan struct{})}
 	exit := make(chan int, 1)
 	go func() { exit <- run(ctx, nil, env, logs) }()
 
@@ -228,6 +230,28 @@ func TestRunServesTheWholeService(t *testing.T) {
 		t.Errorf("the statistics show %v clicks, want 3", total)
 	}
 
+	resp, err := http.Get("http://" + adminAddr + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("metrics: status=%d error=%v", resp.StatusCode, err)
+	}
+	for _, sample := range []string{
+		`http_requests_total{route="/{code}",status="302"} 3`,
+		`http_requests_total{route="/api/v1/links",status="201"} 1`,
+		"cache_misses_total 1", "click_queue_depth 0", "clicks_dropped_total 0",
+	} {
+		if !strings.Contains(string(body), "\n"+sample+"\n") {
+			t.Errorf("missing sample %s", sample)
+		}
+	}
+	if strings.Contains(string(body), token) || strings.Contains(string(body), "/"+code) {
+		t.Error("metrics leaked the token or the short code")
+	}
+
 	cancel()
 	select {
 	case code := <-exit:
@@ -237,10 +261,44 @@ func TestRunServesTheWholeService(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("run did not return after cancel")
 	}
+	if conn, err := net.DialTimeout("tcp", adminAddr, time.Second); err == nil {
+		conn.Close()
+		t.Error("admin listener still open after shutdown")
+	}
 
 	saved, err := mongodb.NewClickStore(db).Range(context.Background(), code,
 		click.Window{From: time.Now().Add(-time.Hour), To: time.Now().Add(time.Hour)})
 	if err != nil || len(saved) != 3 {
 		t.Errorf("MongoDB holds %d clicks (%v), want 3: the shutdown must write the queued clicks", len(saved), err)
+	}
+}
+
+func TestBusyAdminPortClosesOtherListeners(t *testing.T) {
+	dsn, mongoURI := os.Getenv("LF_TEST_PG_DSN"), os.Getenv("LF_TEST_MONGO_URI")
+	if dsn == "" || mongoURI == "" {
+		t.Skip("LF_TEST_PG_DSN and LF_TEST_MONGO_URI are not set")
+	}
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	env := testEnv(map[string]string{
+		"LF_PG_DSN": dsn, "LF_MONGO_URI": mongoURI,
+		"LF_ADMIN_ADDR": busy.Addr().String(),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var log bytes.Buffer
+	if code := run(ctx, nil, env, &log); code != 1 || !strings.Contains(log.String(), "start listener:") {
+		t.Fatalf("expected startup failure on the admin port, exit code %d", code)
+	}
+	for _, name := range []string{"LF_TCP_ADDR", "LF_HTTP_ADDR"} {
+		addr, _ := env(name)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("%s still occupied: %v", name, err)
+		}
+		ln.Close()
 	}
 }

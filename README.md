@@ -6,7 +6,7 @@ The design is specified in the project TDD. The repository contains a REST API, 
 
 ## Current state
 
-Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the [web dashboard](#web-dashboard), REST API and [WebSocket stream](#live-clicks) on port 8080. TCP and HTTP share the same link service and [sharded LRU cache](pkg/cache/sharded_lru.go). PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
+Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the [web dashboard](#web-dashboard), REST API and [WebSocket stream](#live-clicks) on port 8080. The optional [Prometheus](#prometheus) service collects metrics from port 6060. TCP and HTTP share the same link service and [sharded LRU cache](pkg/cache/sharded_lru.go). PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
 
 - `internal/base62` provides encoding, recursive encoding, padding, and decoding with overflow checks.
 - `link.Service` implements `Shortener`: it creates links with generated codes or custom aliases, resolves links while checking expiry, lists an owner's links with cursor pagination, and checks ownership before deletion.
@@ -35,7 +35,7 @@ The REST API supports registration, JWT login, link management, redirects and cl
 - `Counters` starts one owner goroutine; only that goroutine accesses the map of hourly click counts.
 - `Add`, `Series`, and `Top` send requests through a channel; queries receive results through buffered reply channels.
 - `Pipeline` uses an `RWMutex` to protect its started/closed state and queue closure.
-- `Submit` holds an `RLock` while checking the state and attempting to send, allowing concurrent submissions while preventing queue closure; metrics are reported after unlocking.
+- `Submit` holds an `RLock` while checking the state and attempting to send. Producers and workers report queue depth after enqueue and dequeue. Sampling and updating the gauge happen under a separate lock to keep the last reading current.
 - Only `Shutdown` closes the queue: it stops new submissions, then waits for workers to drain the queue and flush their final batches.
 - If its context expires, `Shutdown` cancels the pipeline's write context; repeated calls wait for the same worker completion.
 - Close `Counters` after the pipeline finishes; `Close` signals the owner goroutine and waits for it to exit.
@@ -70,7 +70,7 @@ docker compose up -d --build --wait
 | Variable | Default | Validation |
 |---|---|---|
 | `LF_HTTP_ADDR` | `:8080` | `host:port`; numeric port from 1 to 65535 |
-| `LF_ADMIN_ADDR` | `127.0.0.1:6060` | `host:port`; numeric port from 1 to 65535 |
+| `LF_ADMIN_ADDR` | `127.0.0.1:6060` | Private [metrics listener](#prometheus). Compose uses `:6060` inside the container. |
 | `LF_TCP_ADDR` | `:7070` | `host:port`; numeric port from 1 to 65535 |
 | `LF_PG_DSN` | Required | Nonempty in config; the daemon then parses it and checks the connection |
 | `LF_MONGO_URI` | Required | The daemon connects to MongoDB, pings it and creates missing click indexes |
@@ -160,7 +160,7 @@ go run -ldflags '-X main.version=1.0.0' ./cmd/linkctl version
 
 ## Running the resolver locally
 
-Start the databases, then run the daemon in your terminal. The local daemon and the Compose app use the same ports (7070 and 8080), so run one at a time.
+Start the databases, then run the daemon in your terminal. The local daemon and the Compose app use the same ports (6060, 7070 and 8080), so run one at a time.
 
 ```bash
 docker compose up -d --wait postgres mongo
@@ -170,7 +170,7 @@ export LF_JWT_SECRET=0123456789abcdef0123456789abcdef
 go run ./cmd/linkforged
 ```
 
-After the daemon logs `listening` for both ports, run `go run ./cmd/linkctl ping` in another terminal. A successful check prints `PONG` and exits 0. The command exits 1 on a connection error, timeout or unexpected reply. Use `go run ./cmd/linkctl ping -addr HOST:PORT` for a different server.
+After the daemon logs `listening` for all three ports, run `go run ./cmd/linkctl ping` in another terminal. A successful check prints `PONG` and exits 0. The command exits 1 on a connection error, timeout or unexpected reply. Use `go run ./cmd/linkctl ping -addr HOST:PORT` for a different server.
 
 You can now [import links through the API](#import-into-the-running-service) or insert a demonstration link directly into PostgreSQL.
 
@@ -184,7 +184,7 @@ The lookup prints `https://go.dev`. Use `-addr HOST:PORT` before the code to sel
 
 `linkforged` accepts no arguments: passing `-db` or any other argument exits 2. Invalid configuration, a failed PostgreSQL connection, or a failed migration exits 1. Connection and migration errors use the prefixes `connect to postgres:` and `migrate:`; DSNs and passwords are omitted from logs.
 
-The daemon writes JSON logs to stderr. Ctrl+C or SIGTERM starts a 15-second shutdown window for the two servers and the click pipeline. A clean shutdown logs `stopped` and exits 0.
+The daemon writes JSON logs to stderr. Ctrl+C or SIGTERM starts a 15-second shutdown window for all three listeners and the click pipeline. A clean shutdown logs `stopped` and exits 0.
 
 ## TCP resolver and Docker
 
@@ -198,7 +198,7 @@ Requests and replies end in `\n`; `\r\n` is accepted, command names are case-sen
 
 Invalid commands return `ERR bad_request` and keep the connection open; unexpected resolver errors return `ERR internal`. Requests exceeding 4,096 bytes including the newline return `ERR line_too_long` and close the connection.
 
-The Dockerfile builds with Go 1.25, `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"`. The final `gcr.io/distroless/static-debian13:nonroot` image runs as UID/GID `65532:65532`, exposes ports 7070 and 8080, and uses exec-form `ENTRYPOINT ["/linkforged"]`.
+The Dockerfile builds with Go 1.25, `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"`. The final `scratch` image contains the static binary and a CA certificate bundle. It runs as UID/GID `65532:65532`, exposes ports 6060, 7070 and 8080, and uses exec-form `ENTRYPOINT ["/linkforged"]`.
 
 Compose waits for the `postgres` and `mongo` health checks before starting `app`. On the host, use `localhost:7070` for TCP and `http://localhost:8080` for HTTP. The [readiness endpoint](http://localhost:8080/readyz) returns 200 when both databases respond and 503 if either check fails. The [OpenAPI document](http://localhost:8080/openapi.yaml) lists the HTTP routes.
 
@@ -223,6 +223,35 @@ docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -a -q app)"
 Both TCP lookups should print `https://go.dev`. The HTTP request to `/hello1` should return a 302 redirect to the same URL. Compose allows 20 seconds after SIGTERM so the daemon can finish requests and flush queued clicks to MongoDB. Look for `stopped` and exit code 0.
 
 Run `docker compose stop` to keep the containers and data for another session. To delete the demo containers and their database volumes, run `docker compose down -v`.
+
+## Prometheus
+
+`linkforged` serves [raw metrics](http://127.0.0.1:6060/metrics) on the admin listener. Start the optional Prometheus server with the Compose profile below.
+
+```bash
+docker compose --profile monitoring up -d --build --wait
+curl -fsS http://127.0.0.1:6060/metrics
+docker compose --profile monitoring exec prometheus promtool check config /etc/prometheus/prometheus.yml
+```
+
+Open [Targets](http://127.0.0.1:9090/targets) and look for `linkforge` with state **UP**. The [scrape configuration](deploy/prometheus/prometheus.yml) polls `app:6060/metrics` every five seconds. Compose publishes the admin port and the Prometheus UI only on the host loopback interface. Keep both ports private.
+
+Open [Prometheus](http://127.0.0.1:9090/query) and run `up{job="linkforge"}`. A value of 1 means the last scrape succeeded. Open a short link several times, wait for the next scrape and try the queries below. Rates need at least two samples.
+
+| Question | PromQL |
+|---|---|
+| How many redirects has this process served? | `http_requests_total{job="linkforge",route="/{code}",status="302"}` |
+| How many successful redirects per second? | `sum(rate(http_requests_total{job="linkforge",route="/{code}",status="302"}[1m]))` |
+| What is the estimated p99 redirect latency in milliseconds? | `1000 * histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{job="linkforge",route="/{code}",status="302"}[5m])))` |
+| How often do HTTP and TCP lookups hit or miss the cache? | `cache_hits_total` and `cache_misses_total` |
+| How many clicks are waiting for a worker? | `click_queue_depth` |
+| How many clicks were rejected or lost on a storage error? | `clicks_dropped_total` |
+| How many authenticated subscriptions are open? | `ws_connections` |
+| How many live deliveries were skipped due to full subscriber queues? | `ws_messages_dropped_total` |
+
+HTTP labels use route templates and status codes. A WebSocket upgrade contributes its handshake time to HTTP latency. The live delivery counter counts each missed subscriber separately. Those clicks have already been stored in MongoDB.
+
+Application counters reset on restart. Prometheus stores its history in the `prometheus-data` volume. Use `docker compose --profile monitoring stop prometheus` to stop only the scraper and its UI.
 
 ## Web dashboard
 
@@ -306,7 +335,7 @@ The published image uses the same environment variables and TCP port as the Comp
 ```
 cmd/
   linkctl/                  import, export, config, version, resolve, ping
-  linkforged/               TCP resolver, REST API, JSON logs, signal handling
+  linkforged/               TCP resolver, REST API, admin listener, signal handling
 
 Dockerfile                  multi-stage non-root service image
 compose.yaml                PostgreSQL, MongoDB, and the TCP/HTTP service
@@ -345,7 +374,7 @@ internal/                   application code
   transport/rest/           REST API, redirects and live clicks        M8 / M9
   config/   Loader          environment-only configuration             M3
   linkio/                   text input, JSON Lines storage, CSV export M3
-  observability/Metrics     counters and histograms                    M10
+  observability/            Prometheus counters, gauges and histograms M10
 ```
 
 The `pkg/` tree is a second module so that reusable libraries stay free of any dependency on application code; `go.work` ties the two together for local development. The libraries use only the standard library. `internal/link` imports `pkg/cache` only in tests, where `*cache.LRU[string, link.Link]` satisfies `link.Cache` without an adapter.
@@ -464,11 +493,11 @@ Coverage measured on 2026-12-15 with Go 1.27.2 using `go test -race -count=1 -p 
 |---|---:|---:|
 | `internal/store/postgres` | 80% | 87.9% |
 | `internal/store/mongodb` | 80% | 86.5% |
-| `cmd/linkforged` | 60% | 76.4% |
+| `cmd/linkforged` | 60% | 79.3% |
 | `internal/transport/tcp` | 80% | 91.1% |
 | `cmd/linkctl` | 70% | 91.1% |
 
-The store tests run against real databases and cover assigned IDs, uniqueness, concurrent inserts, pagination, cancellation, click time windows and indexes. The daemon integration test waits for two `listening` messages, exercises the REST API and TCP resolver, then checks that three redirect clicks reached MongoDB after shutdown.
+The store tests run against real databases and cover assigned IDs, uniqueness, concurrent inserts, pagination, cancellation, click time windows and indexes. The daemon integration test waits for three `listening` messages, exercises REST, TCP and the private metrics endpoint, then checks that three redirect clicks reached MongoDB after shutdown. Another test verifies listener cleanup when the admin port is occupied.
 
 Service tests cover generator errors, aliases, retry limits, and store-assigned IDs, including 512 `Shorten` calls across 32 goroutines. The shared-generator test checks 2,048 unique codes with identical random bytes under `-race`.
 

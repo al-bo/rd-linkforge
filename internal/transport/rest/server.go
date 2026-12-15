@@ -113,6 +113,8 @@ func WithLogger(l *slog.Logger) Option {
 // A Server must not be copied after first use.
 type Server struct {
 	addr       string
+	admin      http.Handler
+	metrics    RequestMetrics
 	links      link.Shortener
 	verifier   auth.Verifier
 	accounts   Accounts
@@ -154,7 +156,13 @@ func NewServer(addr string, links link.Shortener, opts ...Option) *Server {
 
 // Handler returns the routes, so that they can be tested without a network.
 func (s *Server) Handler() http.Handler {
+	if s.admin != nil {
+		return s.admin
+	}
 	router := chi.NewRouter()
+	if s.metrics != nil {
+		router.Use(s.measureRequests)
+	}
 
 	notFound := func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "route not found")

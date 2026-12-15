@@ -58,6 +58,7 @@ func sameOrigin(r *http.Request) bool {
 }
 
 func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	if r.URL.RawQuery != "" {
 		writeError(w, http.StatusBadRequest, "validation_failed", "unexpected query parameters")
 		return
@@ -91,6 +92,9 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
+	}
+	if s.metrics != nil {
+		s.metrics.ObserveRequest(routeLive, http.StatusSwitchingProtocols, time.Since(start))
 	}
 
 	first := make(chan string, 1)

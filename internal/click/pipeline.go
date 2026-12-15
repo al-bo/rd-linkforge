@@ -30,6 +30,7 @@ type Pipeline struct {
 	batchSize     int
 	flushInterval time.Duration
 	metrics       Metrics
+	depthMu       sync.Mutex
 	sink          BatchSink
 	store         Store
 	queue         chan Click
@@ -132,14 +133,12 @@ func (p *Pipeline) Start() {
 }
 func (p *Pipeline) Submit(c Click) bool {
 	accepted := false
-	depth := 0
 
 	p.mu.RLock()
 	if !p.closed {
 		select {
 		case p.queue <- c:
 			accepted = true
-			depth = len(p.queue)
 		default:
 		}
 	}
@@ -147,12 +146,20 @@ func (p *Pipeline) Submit(c Click) bool {
 
 	if p.metrics != nil {
 		if accepted {
-			p.metrics.SetQueueDepth(depth)
+			p.reportDepth()
 		} else {
 			p.metrics.ObserveClickDropped()
 		}
 	}
 	return accepted
+}
+
+func (p *Pipeline) reportDepth() {
+	// Sample and publish together so a delayed producer cannot overwrite a
+	// worker's newer reading after the queue drains.
+	p.depthMu.Lock()
+	defer p.depthMu.Unlock()
+	p.metrics.SetQueueDepth(len(p.queue))
 }
 
 func (p *Pipeline) runWorker() {
@@ -166,6 +173,9 @@ func (p *Pipeline) runWorker() {
 			if !ok {
 				p.flush(batch)
 				return
+			}
+			if p.metrics != nil {
+				p.reportDepth()
 			}
 
 			batch = append(batch, c)
