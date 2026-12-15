@@ -38,6 +38,7 @@ type EnvLoader = func(string) (string, bool)
 
 const (
 	shutdownTimeout = 15 * time.Second
+	cacheShards     = 32
 	cacheTTL        = 5 * time.Minute
 	tokenTTL        = 15 * time.Minute
 )
@@ -130,7 +131,7 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 		return 1
 	}
 
-	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize, cache.WithTTL(cacheTTL))
+	lru, err := cache.NewShardedLRU[string, link.Link](cfg.CacheSize, cacheShards, cache.WithTTL(cacheTTL))
 	if err != nil {
 		logger.ErrorContext(ctx, "cache failed:", slog.Any("error", err))
 		return 1

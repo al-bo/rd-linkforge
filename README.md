@@ -6,7 +6,7 @@ The design is specified in the project TDD. The repository contains a REST API, 
 
 ## Current state
 
-Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the [web dashboard](#web-dashboard), REST API and [WebSocket stream](#live-clicks) on port 8080. TCP and HTTP share the same link service and LRU cache. PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
+Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app serves the TCP resolver on port 7070 and the [web dashboard](#web-dashboard), REST API and [WebSocket stream](#live-clicks) on port 8080. TCP and HTTP share the same link service and [sharded LRU cache](pkg/cache/sharded_lru.go). PostgreSQL stores links and accounts. MongoDB stores redirect clicks.
 
 - `internal/base62` provides encoding, recursive encoding, padding, and decoding with overflow checks.
 - `link.Service` implements `Shortener`: it creates links with generated codes or custom aliases, resolves links while checking expiry, lists an owner's links with cursor pagination, and checks ownership before deletion.
@@ -20,6 +20,7 @@ Docker Compose runs PostgreSQL, MongoDB and one `linkforged` container. The app 
 - `linkctl` provides `import`, `export`, `config`, `version`, `ping` and `resolve` commands. Import links into the running service or keep them in a local JSON Lines file.
 - `internal/transport/tcp` implements `transport.Server`: one goroutine per connection, a 4,096-byte request limit, a 60-second idle timeout, and TCP keep-alive every 30 seconds.
 - `cache.LRU[K,V]` combines a map with `container/list` to keep a bounded cache in most-to-least-recently-used order.
+- `cache.ShardedLRU[K,V]` partitions the total capacity among independent LRUs. The daemon uses up to 32 shards with a five-minute TTL. A full shard evicts its own least recently used entry even when another shard has room.
 - `trie.Trie` indexes words by byte and returns prefix matches in ascending byte order, with an optional result limit.
 - `topk.TopK` uses `container/heap` to retain the highest counts, breaking ties by the smaller key. Duplicate keys remain separate entries.
 - `shortid.CodeGenerator` combines 19 random bits from an injected reader with a 16-bit counter to produce six-character base62 codes. The daemon configures it with `crypto/rand.Reader` and passes it to the service.
@@ -40,6 +41,7 @@ The REST API supports registration, JWT login, link management, redirects and cl
 - Close `Counters` after the pipeline finishes; `Close` signals the owner goroutine and waits for it to exit.
 - Each WebSocket has a single reader and a handler that writes events. Shutdown stops new subscriptions and waits for pending and authenticated connections to close. The daemon drains the pipeline before closing the click hub and counters.
 - `LRU` protects its map and list with one `sync.Mutex` in every method, including `Get`, `Len`, and `Keys`.
+- `ShardedLRU` hashes each key with `maphash.Comparable` and a seed fixed at construction. `Get`, `Put` and `Delete` lock only the selected shard. `Len` sums the shard sizes one at a time, so concurrent updates can occur between reads.
 - `Service.Resolve`, `List`, and `Delete` support concurrent calls when the store, cache, and clock do. `Shorten` also supports concurrent calls when a concurrency-safe generator is configured; calls without that option must be serialized because they share the original ID counter.
 - `shortid.CodeGenerator.Next` holds one mutex while reading random bytes and updating its counter. A generator must not be copied after first use.
 - The PostgreSQL stores and MongoDB click store support concurrent use through their drivers. The original in-memory `store.Store` has no locks; its reads are safe together only while no caller mutates it.
@@ -73,7 +75,7 @@ docker compose up -d --build --wait
 | `LF_PG_DSN` | Required | Nonempty in config; the daemon then parses it and checks the connection |
 | `LF_MONGO_URI` | Required | The daemon connects to MongoDB, pings it and creates missing click indexes |
 | `LF_JWT_SECRET` | Required | At least 32 bytes after trimming |
-| `LF_CACHE_SIZE` | `100000` | Positive integer |
+| `LF_CACHE_SIZE` | `100000` | Total entries across all shards. Must be positive. Values below 32 use one shard per entry. |
 | `LF_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`, case-insensitive |
 
 For example, using local demonstration values:
@@ -316,6 +318,7 @@ pkg/                        reusable libraries — a separate Go module
             CodeGenerator   mutex, random bits + counter, base62       M4 / M7
   cache/    Cache[K,V]       cache contract                             M4
             LRU[K,V]        bounded map + doubly linked list           M4
+            ShardedLRU[K,V] independently locked LRU shards            M10
   trie/     Trie            byte-based prefix index                    M4
   topk/     TopK, Item      bounded heap of ranked items               M4
 
