@@ -6,6 +6,7 @@
 *.out
 *.test
 *.prof
+*.pprof
 
 # Go workspace sum file — the workspace itself is committed
 go.work.sum

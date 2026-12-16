@@ -243,6 +243,12 @@ func (s *Server) Start(ctx context.Context) error {
 		IdleTimeout:       60 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	if s.admin != nil {
+		// A long profile must leave time for the public listeners and click queue to drain.
+		adminCtx, cancel := context.WithCancel(context.Background())
+		serv.BaseContext = func(net.Listener) context.Context { return adminCtx }
+		serv.RegisterOnShutdown(cancel)
+	}
 
 	s.httpServer = &serv
 	s.listener = listener

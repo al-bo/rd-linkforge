@@ -70,7 +70,7 @@ docker compose up -d --build --wait
 | Variable | Default | Validation |
 |---|---|---|
 | `LF_HTTP_ADDR` | `:8080` | `host:port`; numeric port from 1 to 65535 |
-| `LF_ADMIN_ADDR` | `127.0.0.1:6060` | Private [metrics listener](#prometheus). Compose uses `:6060` inside the container. |
+| `LF_ADMIN_ADDR` | `127.0.0.1:6060` | Private listener for [metrics](#prometheus) and [pprof](#pprof). Compose uses `:6060` inside the container. |
 | `LF_TCP_ADDR` | `:7070` | `host:port`; numeric port from 1 to 65535 |
 | `LF_PG_DSN` | Required | Nonempty in config; the daemon then parses it and checks the connection |
 | `LF_MONGO_URI` | Required | The daemon connects to MongoDB, pings it and creates missing click indexes |
@@ -232,7 +232,7 @@ The daemon writes one JSON access record to stderr per public HTTP request. To f
 {"time":"2026-12-15T10:00:00Z","level":"INFO","msg":"http request","method":"GET","route":"/{code}","status":302,"duration_ms":0.185}
 ```
 
-The route is a chi template or `unmatched`. The access log omits short codes, query strings, headers, bodies, target URLs and client addresses. Failed operations may produce a separate diagnostic with a known error category or the Go error type. A successful WebSocket handshake is logged once with status `101` as soon as the connection upgrades. The private metrics listener skips access logging.
+The route is a chi template or `unmatched`. The access log omits short codes, query strings, headers, bodies, target URLs and client addresses. Failed operations may produce a separate diagnostic with a known error category or the Go error type. A successful WebSocket handshake is logged once with status `101` as soon as the connection upgrades. The private admin listener skips access logging.
 
 Responses below 400 use `INFO`, 4xx responses use `WARN` and 5xx responses use `ERROR`. Set `LF_LOG_LEVEL=warn` to suppress successful requests during a load test. Prometheus continues to count all requests. Compose keeps up to three 10 MB log files for the app container.
 
@@ -264,6 +264,24 @@ Open [Prometheus](http://127.0.0.1:9090/query) and run `up{job="linkforge"}`. A 
 HTTP labels use route templates and status codes. A WebSocket upgrade contributes its handshake time to HTTP latency. The live delivery counter counts each missed subscriber separately. Those clicks have already been stored in MongoDB.
 
 Application counters reset on restart. Prometheus stores its history in the `prometheus-data` volume. Use `docker compose --profile monitoring stop prometheus` to stop only the scraper and its UI.
+
+## pprof
+
+Open the [pprof index](http://127.0.0.1:6060/debug/pprof/) while `linkforged` is running. The admin listener serves profiles even when the optional Prometheus container is stopped. Keep this port private. The endpoints have no authentication and profiles can contain stack traces and process details.
+
+Run these commands on the host. While the first command collects CPU samples, use Linkforge in another terminal or browser. An idle app may yield very few samples.
+
+```bash
+curl -fsS 'http://127.0.0.1:6060/debug/pprof/profile?seconds=10' -o cpu.prof
+go tool pprof -top cpu.prof
+
+curl -fsS http://127.0.0.1:6060/debug/pprof/heap -o heap.prof
+go tool pprof -top -inuse_space heap.prof
+
+curl -fsS 'http://127.0.0.1:6060/debug/pprof/goroutine?debug=1'
+```
+
+CPU samples show where the process spent CPU time during the capture. The heap profile estimates live allocations. The goroutine report groups current goroutines by stack. Only one CPU capture can run at a time. Shutting down the daemon stops active profiles so the click queue can drain.
 
 ## Web dashboard
 

@@ -15,6 +15,7 @@
 **/*.pdf
 **/*.out
 **/*.prof
+**/*.pprof
 **/*.test
 **/*.exe
 bin
