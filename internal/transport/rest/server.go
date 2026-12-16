@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -142,7 +141,7 @@ func NewServer(addr string, links link.Shortener, opts ...Option) *Server {
 		clicks:    click.NoopIngester{},
 		statistic: click.NoopAggregator{},
 		clock:     time.Now,
-		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:    slog.New(slog.DiscardHandler),
 	}
 
 	for _, opt := range opts {
@@ -160,9 +159,7 @@ func (s *Server) Handler() http.Handler {
 		return s.admin
 	}
 	router := chi.NewRouter()
-	if s.metrics != nil {
-		router.Use(s.measureRequests)
-	}
+	router.Use(s.observeRequests)
 
 	notFound := func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "route not found")
@@ -183,7 +180,7 @@ func (s *Server) Handler() http.Handler {
 		if err == nil {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 		} else {
-			s.logger.ErrorContext(ctx, "request:", slog.Any("request", err))
+			s.logger.ErrorContext(ctx, "readiness check failed", transport.ErrorAttr(err))
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 		}
 	})

@@ -4,11 +4,12 @@ import (
 	"compress/gzip"
 	"embed"
 	"io"
-	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/al-bo/rd-linkforge/internal/transport"
 )
 
 //go:embed openapi.yaml ui
@@ -36,7 +37,7 @@ func (s *Server) registerDocs(router chi.Router) {
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 	spec, err := webFS.Open("openapi.yaml")
 	if err != nil {
-		s.logger.ErrorContext(r.Context(), "open OpenAPI document", slog.Any("error", err))
+		s.logger.ErrorContext(r.Context(), "open OpenAPI document", transport.ErrorAttr(err))
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")
 		return
 	}
@@ -44,7 +45,7 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/yaml")
 	if _, err := io.Copy(w, spec); err != nil {
-		s.logger.ErrorContext(r.Context(), "write OpenAPI document", slog.Any("error", err))
+		s.logger.ErrorContext(r.Context(), "write OpenAPI document", transport.ErrorAttr(err))
 	}
 }
 
@@ -70,20 +71,20 @@ func (s *Server) swaggerAsset(name, contentType string) http.HandlerFunc {
 
 		file, err := webFS.Open(path)
 		if err != nil {
-			s.logger.ErrorContext(r.Context(), "open Swagger UI asset", slog.Any("error", err))
+			s.logger.ErrorContext(r.Context(), "open Swagger UI asset", transport.ErrorAttr(err))
 			writeError(w, http.StatusInternalServerError, "internal", "internal error")
 			return
 		}
 		defer file.Close()
 		reader, err := gzip.NewReader(file)
 		if err != nil {
-			s.logger.ErrorContext(r.Context(), "decompress Swagger UI asset", slog.Any("error", err))
+			s.logger.ErrorContext(r.Context(), "decompress Swagger UI asset", transport.ErrorAttr(err))
 			writeError(w, http.StatusInternalServerError, "internal", "internal error")
 			return
 		}
 		defer reader.Close()
 		if _, err := io.Copy(w, reader); err != nil {
-			s.logger.ErrorContext(r.Context(), "write Swagger UI asset", slog.Any("error", err))
+			s.logger.ErrorContext(r.Context(), "write Swagger UI asset", transport.ErrorAttr(err))
 		}
 	}
 }

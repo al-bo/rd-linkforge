@@ -137,7 +137,7 @@ func (s *Server) acceptLoop(ctx context.Context, listener net.Listener) {
 			s.mu.Unlock()
 
 			if !closed {
-				s.logger.Error("tcp: accept failed", "error", err)
+				s.logger.Error("tcp: accept failed", transport.ErrorAttr(err))
 			}
 			return
 		}
@@ -181,7 +181,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		s.mu.Unlock()
 
 		if err != nil {
-			s.logger.Error("tcp: set read deadline failed", "error", err)
+			s.logger.Error("tcp: set read deadline failed", transport.ErrorAttr(err))
 			return
 		}
 
@@ -206,12 +206,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				response = errNotFound
 			} else {
 				response = errInternal
-				s.logger.Error("resolver: resolve failed", "error", err)
+				s.logger.Error("resolver: resolve failed", transport.ErrorAttr(err))
 			}
 		}
 
 		if _, err := io.WriteString(conn, response); err != nil {
-			s.logger.Error("tcp: write response failed", "error", err)
+			s.logger.Error("tcp: write response failed", transport.ErrorAttr(err))
 			return
 		}
 	}
@@ -222,13 +222,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	if err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
 			if _, err := io.WriteString(conn, errRequestLong); err != nil {
-				s.logger.Error("tcp: write response failed", "error", err)
+				s.logger.Error("tcp: write response failed", transport.ErrorAttr(err))
 				return
 			}
 		} else if errors.As(err, &netErr) && netErr.Timeout() {
 			return
 		} else {
-			s.logger.Error("tcp: read failed", "error", err)
+			s.logger.Error("tcp: read failed", transport.ErrorAttr(err))
 		}
 	}
 }
@@ -256,13 +256,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if !s.closed {
 		s.closed = true
 		if err := s.listener.Close(); err != nil {
-			s.logger.Error("tcp: listener close", "error", err)
+			s.logger.Error("tcp: listener close", transport.ErrorAttr(err))
 		}
 
 		for conn := range s.conns {
 			err := conn.SetReadDeadline(time.Now())
 			if err != nil {
-				s.logger.Error("tcp: connection set read deadline error", "error", err)
+				s.logger.Error("tcp: connection set read deadline error", transport.ErrorAttr(err))
 			}
 		}
 

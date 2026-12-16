@@ -76,9 +76,7 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 
 	cfg, err := config.NewEnvLoader(env).Load(ctx)
 	if err != nil {
-		if _, writeErr := fmt.Fprintf(stderr, "invalid configuration:\n%v\n", err); writeErr != nil {
-			logger.ErrorContext(ctx, "write configuration error failed", slog.Any("error", writeErr))
-		}
+		logger.ErrorContext(ctx, "invalid configuration", slog.Any("error", err))
 		return 1
 	}
 
@@ -97,14 +95,14 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 	pingErr := pool.Ping(ctx)
 
 	if pingErr != nil {
-		logger.ErrorContext(ctx, "connect to postgres:", slog.Any("error", pingErr))
+		logger.ErrorContext(ctx, "connect to postgres:", transport.ErrorAttr(pingErr))
 		return 1
 	}
 
 	migrateErr := postgres.Migrate(ctx, pool)
 
 	if migrateErr != nil {
-		logger.ErrorContext(ctx, "migrate:", slog.Any("error", migrateErr))
+		logger.ErrorContext(ctx, "migrate:", transport.ErrorAttr(migrateErr))
 		return 1
 	}
 

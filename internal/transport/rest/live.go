@@ -93,9 +93,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if s.metrics != nil {
-		s.metrics.ObserveRequest(routeLive, http.StatusSwitchingProtocols, time.Since(start))
-	}
+	s.recordRequest(r, routeLive, http.StatusSwitchingProtocols, time.Since(start))
 
 	first := make(chan string, 1)
 	disconnected := make(chan struct{})

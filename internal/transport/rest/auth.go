@@ -2,11 +2,11 @@ package rest
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/al-bo/rd-linkforge/internal/auth"
+	"github.com/al-bo/rd-linkforge/internal/transport"
 )
 
 type credentialsRequest struct {
@@ -85,7 +85,7 @@ func (s *Server) writeAuthError(w http.ResponseWriter, r *http.Request, err erro
 	case errors.Is(err, auth.ErrInvalidCredentials):
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid email or password")
 	default:
-		s.logger.ErrorContext(r.Context(), "account request failed", slog.String("path", r.URL.Path), slog.Any("error", err))
+		s.logger.ErrorContext(r.Context(), "account request failed", transport.ErrorAttr(err))
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")
 	}
 }

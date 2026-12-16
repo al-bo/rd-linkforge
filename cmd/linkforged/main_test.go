@@ -106,6 +106,9 @@ func TestRunStartupErrors(t *testing.T) {
 			if strings.Contains(stderr.String(), "secret-password") {
 				t.Errorf("stderr leaks a credential: %q", stderr.String())
 			}
+			if !json.Valid(stderr.Bytes()) {
+				t.Error("expected a single JSON error record")
+			}
 		})
 	}
 }
@@ -250,6 +253,15 @@ func TestRunServesTheWholeService(t *testing.T) {
 	}
 	if strings.Contains(string(body), token) || strings.Contains(string(body), "/"+code) {
 		t.Error("metrics leaked the token or the short code")
+	}
+	accessLog := logs.String()
+	if strings.Count(accessLog, `"route":"/{code}","status":302`) != 3 {
+		t.Error("expected three redirects logged with the route template")
+	}
+	for _, secret := range []string{token, "/" + code, "ann@example.com", "correct horse", "https://example.com/page", dsn, mongoURI} {
+		if strings.Contains(accessLog, secret) {
+			t.Error("daemon logs leaked request data or credentials")
+		}
 	}
 
 	cancel()

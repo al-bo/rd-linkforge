@@ -224,6 +224,18 @@ Both TCP lookups should print `https://go.dev`. The HTTP request to `/hello1` sh
 
 Run `docker compose stop` to keep the containers and data for another session. To delete the demo containers and their database volumes, run `docker compose down -v`.
 
+## HTTP request logs
+
+The daemon writes one JSON access record to stderr per public HTTP request. To follow the logs, run `docker compose logs -f --no-log-prefix app`. Open a short link to see a redirect like this one.
+
+```json
+{"time":"2026-12-15T10:00:00Z","level":"INFO","msg":"http request","method":"GET","route":"/{code}","status":302,"duration_ms":0.185}
+```
+
+The route is a chi template or `unmatched`. The access log omits short codes, query strings, headers, bodies, target URLs and client addresses. Failed operations may produce a separate diagnostic with a known error category or the Go error type. A successful WebSocket handshake is logged once with status `101` as soon as the connection upgrades. The private metrics listener skips access logging.
+
+Responses below 400 use `INFO`, 4xx responses use `WARN` and 5xx responses use `ERROR`. Set `LF_LOG_LEVEL=warn` to suppress successful requests during a load test. Prometheus continues to count all requests. Compose keeps up to three 10 MB log files for the app container.
+
 ## Prometheus
 
 `linkforged` serves [raw metrics](http://127.0.0.1:6060/metrics) on the admin listener. Start the optional Prometheus server with the Compose profile below.

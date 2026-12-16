@@ -25,6 +25,11 @@ services:
   app:
     build: .
     stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       postgres:
         condition: service_healthy
@@ -32,6 +37,7 @@ services:
         condition: service_healthy
     environment:
       LF_ADMIN_ADDR: ":6060"
+      LF_LOG_LEVEL: "${LF_LOG_LEVEL:-info}"
       LF_PG_DSN: postgres://postgres:linkforge@postgres:5432/linkforge
       LF_MONGO_URI: mongodb://mongo:27017
       LF_JWT_SECRET: 0123456789abcdef0123456789abcdef
