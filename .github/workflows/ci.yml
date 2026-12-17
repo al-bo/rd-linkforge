@@ -152,7 +152,7 @@ jobs:
         with:
           script: |
             const owner = context.repo.owner.toLowerCase();
-            const packageName = 'linkforged';
+            const packageName = 'rd-linkforge';
             const organization = context.payload.repository.owner.type === 'Organization';
             const route = organization
               ? 'GET /orgs/{org}/packages/{package_type}/{package_name}'

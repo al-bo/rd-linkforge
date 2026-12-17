@@ -379,7 +379,7 @@ The [hub](internal/click/hub.go) delivers successful redirects after MongoDB acc
 
 ## Private images in GitHub Container Registry
 
-Only pushes to `main`, including merges, can publish an image. After `check`, `lint` and both [image checks](#validation) pass, the `publish` job builds and pushes `ghcr.io/al-bo/linkforged:latest` and `ghcr.io/al-bo/linkforged:sha-<full-commit-SHA>`. A newer push to `main` cancels the previous run.
+Only pushes to `main`, including merges, can publish an image. After `check`, `lint` and both [image checks](#validation) pass, the `publish` job builds and pushes `ghcr.io/al-bo/rd-linkforge:latest` and `ghcr.io/al-bo/rd-linkforge:sha-<full-commit-SHA>`. A newer push to `main` cancels the previous run.
 
 Each image supports `linux/amd64` and `linux/arm64`. Go cross-compiles both binaries on the builder's native platform, so no QEMU setup is needed. The source and revision labels associate the image with this repository and its commit.
 
@@ -389,7 +389,7 @@ To pull the private image locally, use a personal access token **(classic)** wit
 
 ```bash
 printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u al-bo --password-stdin
-docker pull ghcr.io/al-bo/linkforged:latest
+docker pull ghcr.io/al-bo/rd-linkforge:latest
 ```
 
 The published image uses the same environment variables and TCP port as the Compose app service. If the package already exists but belongs to a different repository, grant this repository access under the package's **Manage Actions access** settings before publishing.
