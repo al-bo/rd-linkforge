@@ -30,9 +30,9 @@ func (resolveTestResolver) Resolve(_ context.Context, code string) (link.Link, e
 	}
 }
 
-func startResolveServer(t *testing.T) *tcp.Server {
+func startResolveServer(t *testing.T, resolver tcp.Resolver) *tcp.Server {
 	t.Helper()
-	s := tcp.NewServer("127.0.0.1:0", resolveTestResolver{})
+	s := tcp.NewServer("127.0.0.1:0", resolver)
 	if err := s.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func startResolveServer(t *testing.T) *tcp.Server {
 }
 
 func TestResolveCommand(t *testing.T) {
-	s := startResolveServer(t)
+	s := startResolveServer(t, resolveTestResolver{})
 	for _, tc := range []struct {
 		code       string
 		wantExit   int
@@ -93,7 +93,45 @@ func TestResolveUsageErrors(t *testing.T) {
 	}
 }
 
-func TestResolveUnavailableServer(t *testing.T) {
+func TestPingCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, stdout string
+		exit                int
+	}{
+		{"pong", "PONG\n", "PONG\n", 0},
+		{"CRLF", "PONG\r\n", "PONG\n", 0},
+		{"wrong command", "OK https://go.dev\n", "", 1},
+		{"trailing data", "PONG extra\n", "", 1},
+		{"oversized", strings.Repeat("x", maxResolverResponseSize) + "\n", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, requests := startResolvePeer(t, &tc.reply)
+			code, stdout, stderr := runCommand(t, "ping", "-addr", addr)
+			if code != tc.exit || stdout != tc.stdout || (stderr == "") != (code == 0) {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			select {
+			case request := <-requests:
+				if request != "PING\n" {
+					t.Errorf("request=%q", request)
+				}
+			default:
+				t.Error("ping did not send a request")
+			}
+		})
+	}
+}
+
+func TestPingUsageErrors(t *testing.T) {
+	for _, arg := range []string{"extra", "-bad", "-addr"} {
+		code, stdout, stderr := runCommand(t, "ping", arg)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "Usage: linkctl ping [-addr HOST:PORT]") {
+			t.Errorf("%s: code=%d stdout=%q stderr=%q", arg, code, stdout, stderr)
+		}
+	}
+}
+
+func TestResolverUnavailableServer(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -102,9 +140,11 @@ func TestResolveUnavailableServer(t *testing.T) {
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	code, stdout, stderr := runCommand(t, "resolve", "-addr", addr, "known")
-	if code != 1 || stdout != "" || !strings.Contains(stderr, "connect to resolver failed") {
-		t.Errorf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	for _, args := range [][]string{{"resolve", "-addr", addr, "known"}, {"ping", "-addr", addr}} {
+		code, stdout, stderr := runCommand(t, args...)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "connect to resolver failed") {
+			t.Errorf("%s: code=%d stdout=%q stderr=%q", args[0], code, stdout, stderr)
+		}
 	}
 }
 
@@ -160,13 +200,23 @@ func startResolvePeer(t *testing.T, response *string) (string, <-chan string) {
 	return listener.Addr().String(), requests
 }
 
-func TestResolveCancelsBlockedRead(t *testing.T) {
+func TestResolverCancelsBlockedRead(t *testing.T) {
+	t.Run("resolve", func(t *testing.T) {
+		checkBlockedRead(t, "RESOLVE known\n", "resolve", "known")
+	})
+	t.Run("ping", func(t *testing.T) {
+		checkBlockedRead(t, "PING\n", "ping")
+	})
+}
+
+func checkBlockedRead(t *testing.T, wantRequest, command string, args ...string) {
+	t.Helper()
 	addr, requests := startResolvePeer(t, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
 	started := time.Now()
-	code := run(ctx, []string{"resolve", "-addr", addr, "known"}, loggingEnv(t, nil), &stdout, &stderr)
+	code := run(ctx, append([]string{command, "-addr", addr}, args...), loggingEnv(t, nil), &stdout, &stderr)
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Errorf("read ignored parent deadline: elapsed=%v", elapsed)
 	}
@@ -175,7 +225,7 @@ func TestResolveCancelsBlockedRead(t *testing.T) {
 	}
 	select {
 	case request := <-requests:
-		if request != "RESOLVE known\n" {
+		if request != wantRequest {
 			t.Errorf("request=%q", request)
 		}
 	default:

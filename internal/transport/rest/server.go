@@ -4,9 +4,7 @@ package rest
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,9 +22,6 @@ import (
 var ErrStarted = errors.New("rest: server was already started")
 
 var _ transport.Server = (*Server)(nil)
-
-//go:embed openapi.yaml
-var openAPISpec string
 
 // Accounts is what the server needs to register and log users in. *auth.Service satisfies it.
 // Implementations must support concurrent calls.
@@ -117,12 +112,15 @@ func WithLogger(l *slog.Logger) Option {
 // A Server must not be copied after first use.
 type Server struct {
 	addr       string
+	admin      http.Handler
+	metrics    RequestMetrics
 	links      link.Shortener
 	verifier   auth.Verifier
 	accounts   Accounts
 	isReady    func(context.Context) error
 	clicks     click.Ingester
 	statistic  click.Aggregator
+	live       *liveStream
 	hashKey    []byte
 	clock      func() time.Time
 	logger     *slog.Logger
@@ -143,7 +141,7 @@ func NewServer(addr string, links link.Shortener, opts ...Option) *Server {
 		clicks:    click.NoopIngester{},
 		statistic: click.NoopAggregator{},
 		clock:     time.Now,
-		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:    slog.New(slog.DiscardHandler),
 	}
 
 	for _, opt := range opts {
@@ -157,7 +155,11 @@ func NewServer(addr string, links link.Shortener, opts ...Option) *Server {
 
 // Handler returns the routes, so that they can be tested without a network.
 func (s *Server) Handler() http.Handler {
+	if s.admin != nil {
+		return securityHeaders(s.admin)
+	}
 	router := chi.NewRouter()
+	router.Use(securityHeaders, s.observeRequests)
 
 	notFound := func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "route not found")
@@ -178,21 +180,21 @@ func (s *Server) Handler() http.Handler {
 		if err == nil {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 		} else {
-			s.logger.ErrorContext(ctx, "request:", slog.Any("request", err))
+			s.logger.ErrorContext(ctx, "readiness check failed", transport.ErrorAttr(err))
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 		}
 	})
 
-	router.Get(routeOpenAPI, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/yaml")
-		if _, err := io.WriteString(w, openAPISpec); err != nil {
-			s.logger.ErrorContext(r.Context(), "write OpenAPI document", slog.Any("error", err))
-		}
-	})
+	s.registerDocs(router)
+	registerUI(router)
+	if s.live != nil {
+		router.Get(routeLive, s.handleLive)
+	}
 
-	router.Get(routeRedirect, s.handleRedirect)
+	router.With(requestDeadline).Get(routeRedirect, s.handleRedirect)
 
 	router.Route("/api/v1", func(api chi.Router) {
+		api.Use(requestDeadline)
 		if s.accounts != nil {
 			api.Post(routeRegister, s.handleRegister)
 			api.Post(routeLogin, s.handleLogin)
@@ -241,6 +243,15 @@ func (s *Server) Start(ctx context.Context) error {
 		Handler:           s.Handler(),
 		IdleTimeout:       60 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	if s.admin != nil {
+		// A long profile must leave time for the public listeners and click queue to drain.
+		adminCtx, cancel := context.WithCancel(context.Background())
+		serv.BaseContext = func(net.Listener) context.Context { return adminCtx }
+		serv.RegisterOnShutdown(cancel)
 	}
 
 	s.httpServer = &serv
@@ -277,22 +288,34 @@ func (s *Server) Addr() string {
 // context expires, it closes the remaining connections. Repeated calls are safe.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
+	if !s.closed && s.live != nil {
+		// net/http does not close hijacked WebSocket connections.
+		close(s.live.stop)
+		if s.live.active == 0 {
+			close(s.live.done)
+		}
+	}
 	s.closed = true
 	server, done := s.httpServer, s.serveDone
 	s.mu.Unlock()
 
-	if server == nil {
-		return nil
+	var err error
+	if server != nil {
+		err = server.Shutdown(ctx)
+		if err != nil {
+			if closeErr := server.Close(); closeErr != nil {
+				s.logger.ErrorContext(ctx, "rest: close connections", slog.Any("error", closeErr))
+			}
+		}
+		<-done
 	}
-
-	err := server.Shutdown(ctx)
-	if err != nil {
-		if closeErr := server.Close(); closeErr != nil {
-			s.logger.ErrorContext(ctx, "rest: close connections", slog.Any("error", closeErr))
+	if s.live != nil {
+		select {
+		case <-s.live.done:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-
-	<-done
 
 	return err
 }

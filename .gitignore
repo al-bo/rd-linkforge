@@ -6,13 +6,16 @@
 *.out
 *.test
 *.prof
+*.pprof
 
 # Go workspace sum file — the workspace itself is committed
 go.work.sum
 
 # Local environment
 .env
-.env.local
+.env.*
+!.env.example
+secrets/
 
 # Editors / OS
 .idea/

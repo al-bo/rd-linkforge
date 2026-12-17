@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -45,9 +46,6 @@ func (l *EnvLoader) Load(ctx context.Context) (Config, error) {
 		HTTPAddr:  l.value("LF_HTTP_ADDR", ":8080"),
 		AdminAddr: l.value("LF_ADMIN_ADDR", "127.0.0.1:6060"),
 		TCPAddr:   l.value("LF_TCP_ADDR", ":7070"),
-		PGDSN:     l.value("LF_PG_DSN", ""),
-		MongoURI:  l.value("LF_MONGO_URI", ""),
-		JWTSecret: l.value("LF_JWT_SECRET", ""),
 	}
 
 	var problems []error
@@ -60,14 +58,20 @@ func (l *EnvLoader) Load(ctx context.Context) (Config, error) {
 			problems = append(problems, fmt.Errorf("%s: %w", address.key, err))
 		}
 	}
-	for _, credential := range []struct{ key, value string }{
-		{"LF_PG_DSN", cfg.PGDSN},
-		{"LF_MONGO_URI", cfg.MongoURI},
-		{"LF_JWT_SECRET", cfg.JWTSecret},
+	for _, credential := range []struct {
+		key string
+		dst *string
+	}{
+		{"LF_PG_DSN", &cfg.PGDSN},
+		{"LF_MONGO_URI", &cfg.MongoURI},
+		{"LF_JWT_SECRET", &cfg.JWTSecret},
 	} {
-		if credential.value == "" {
-			problems = append(problems, fmt.Errorf("%s: %w", credential.key, ErrMissing))
+		value, err := l.credential(credential.key)
+		if err != nil {
+			problems = append(problems, err)
+			continue
 		}
+		*credential.dst = value
 	}
 	if cfg.JWTSecret != "" && len(cfg.JWTSecret) < 32 {
 		problems = append(problems, fmt.Errorf("LF_JWT_SECRET: %w: must contain at least 32 bytes", ErrInvalid))
@@ -87,6 +91,34 @@ func (l *EnvLoader) Load(ctx context.Context) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// Mounted secrets and direct values are mutually exclusive. Never include
+// file paths, file contents or OS errors in configuration logs.
+func (l *EnvLoader) credential(key string) (string, error) {
+	value := l.value(key, "")
+	fileKey := key + "_FILE"
+	path := l.value(fileKey, "")
+	if path != "" {
+		if value != "" {
+			return "", fmt.Errorf("%s: %w: cannot also set %s", key, ErrInvalid, fileKey)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w: cannot open secret", fileKey, ErrInvalid)
+		}
+		defer f.Close()
+		const maxSecretBytes = 64 << 10
+		data, err := io.ReadAll(io.LimitReader(f, maxSecretBytes+1))
+		if err != nil || len(data) > maxSecretBytes {
+			return "", fmt.Errorf("%s: %w: unreadable or oversized secret", fileKey, ErrInvalid)
+		}
+		value = strings.TrimSpace(string(data))
+	}
+	if value == "" {
+		return "", fmt.Errorf("%s: %w", key, ErrMissing)
+	}
+	return value, nil
 }
 
 func (l *EnvLoader) value(key, fallback string) string {

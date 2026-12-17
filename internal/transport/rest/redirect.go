@@ -17,6 +17,7 @@ func (s *Server) handleRedirect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.clicks.Submit(click.Click{
+		OwnerID:   resolved.OwnerID,
 		Code:      code,
 		At:        s.clock().UTC(),
 		IPHash:    hashIP(s.hashKey, r.RemoteAddr),

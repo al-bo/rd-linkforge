@@ -45,7 +45,7 @@ func run(ctx context.Context, args []string, env EnvLoader, stdout, stderr io.Wr
 	h := slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level})
 	logger := slog.New(h)
 	usage := func() {
-		if _, err := fmt.Fprintln(stderr, "Usage: linkctl <import|export|config|version|resolve> [arguments]"); err != nil {
+		if _, err := fmt.Fprintln(stderr, "Usage: linkctl <import|export|config|version|resolve|ping> [arguments]"); err != nil {
 			logger.ErrorContext(ctx, "write usage failed", slog.Any("error", err))
 		}
 	}
@@ -57,15 +57,15 @@ func run(ctx context.Context, args []string, env EnvLoader, stdout, stderr io.Wr
 	}
 	switch args[0] {
 	case "import":
-		return runImport(ctx, args[1:], logger, stdout, stderr)
+		return runImport(ctx, args[1:], env, logger, stdout, stderr)
 	case "config":
 		return runConfig(ctx, args[1:], env, logger, stdout, stderr)
 	case "export":
 		return runExport(ctx, args[1:], logger, stdout, stderr)
 	case "version":
 		return runVersion(ctx, args[1:], logger, stdout, stderr)
-	case "resolve":
-		return runResolve(ctx, args[1:], logger, stdout, stderr)
+	case "resolve", "ping":
+		return runResolver(ctx, args[0], args[1:], logger, stdout, stderr)
 	default:
 		logger.ErrorContext(ctx, "unknown command")
 		usage()

@@ -9,12 +9,14 @@
 **/.DS_Store
 **/.env
 **/.env.*
+**/secrets
 **/*.jsonl
 **/*.csv
 **/*.db
 **/*.pdf
 **/*.out
 **/*.prof
+**/*.pprof
 **/*.test
 **/*.exe
 bin

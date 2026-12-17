@@ -2,13 +2,13 @@ package rest
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 	"time"
 
 	"github.com/al-bo/rd-linkforge/internal/click"
+	"github.com/al-bo/rd-linkforge/internal/transport"
 )
 
 type bucketResponse struct {
@@ -90,7 +90,7 @@ func (s *Server) handleLinkStats(w http.ResponseWriter, r *http.Request) {
 
 	buckets, err := s.statistic.Series(r.Context(), resolved.Code, window, granularity)
 	if err != nil {
-		s.logger.ErrorContext(r.Context(), "get link statistics", slog.Any("error", err))
+		s.logger.ErrorContext(r.Context(), "get link statistics", transport.ErrorAttr(err))
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")
 		return
 	}
@@ -131,7 +131,7 @@ func (s *Server) handleTopStats(w http.ResponseWriter, r *http.Request) {
 
 	totals, err := s.statistic.Top(r.Context(), window, n)
 	if err != nil {
-		s.logger.ErrorContext(r.Context(), "get top links", slog.Any("error", err))
+		s.logger.ErrorContext(r.Context(), "get top links", transport.ErrorAttr(err))
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")
 		return
 	}

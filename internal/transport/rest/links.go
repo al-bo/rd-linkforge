@@ -2,7 +2,6 @@ package rest
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/al-bo/rd-linkforge/internal/base62"
 	"github.com/al-bo/rd-linkforge/internal/link"
+	"github.com/al-bo/rd-linkforge/internal/transport"
 )
 
 type createLinkRequest struct {
@@ -158,7 +158,7 @@ func (s *Server) writeLinkError(w http.ResponseWriter, r *http.Request, err erro
 	case errors.Is(err, link.ErrEmptyOwner):
 		writeError(w, http.StatusBadRequest, "validation_failed", "owner is required")
 	default:
-		s.logger.ErrorContext(r.Context(), "link request failed", slog.String("method", r.Method), slog.Any("error", err))
+		s.logger.ErrorContext(r.Context(), "link request failed", transport.ErrorAttr(err))
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")
 	}
 }

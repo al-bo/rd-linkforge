@@ -1,4 +1,4 @@
-// Command linkforged serves the TCP resolver and the REST API.
+// Command linkforged serves the TCP resolver, REST API and live click stream.
 package main
 
 import (
@@ -20,6 +20,7 @@ import (
 	"github.com/al-bo/rd-linkforge/internal/click"
 	"github.com/al-bo/rd-linkforge/internal/config"
 	"github.com/al-bo/rd-linkforge/internal/link"
+	"github.com/al-bo/rd-linkforge/internal/observability"
 	"github.com/al-bo/rd-linkforge/internal/store/mongodb"
 	"github.com/al-bo/rd-linkforge/internal/store/postgres"
 	"github.com/al-bo/rd-linkforge/internal/transport"
@@ -38,6 +39,7 @@ type EnvLoader = func(string) (string, bool)
 
 const (
 	shutdownTimeout = 15 * time.Second
+	cacheShards     = 32
 	cacheTTL        = 5 * time.Minute
 	tokenTTL        = 15 * time.Minute
 )
@@ -74,9 +76,7 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 
 	cfg, err := config.NewEnvLoader(env).Load(ctx)
 	if err != nil {
-		if _, writeErr := fmt.Fprintf(stderr, "invalid configuration:\n%v\n", err); writeErr != nil {
-			logger.ErrorContext(ctx, "write configuration error failed", slog.Any("error", writeErr))
-		}
+		logger.ErrorContext(ctx, "invalid configuration", slog.Any("error", err))
 		return 1
 	}
 
@@ -95,14 +95,14 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 	pingErr := pool.Ping(ctx)
 
 	if pingErr != nil {
-		logger.ErrorContext(ctx, "connect to postgres:", slog.Any("error", pingErr))
+		logger.ErrorContext(ctx, "connect to postgres:", transport.ErrorAttr(pingErr))
 		return 1
 	}
 
 	migrateErr := postgres.Migrate(ctx, pool)
 
 	if migrateErr != nil {
-		logger.ErrorContext(ctx, "migrate:", slog.Any("error", migrateErr))
+		logger.ErrorContext(ctx, "migrate:", transport.ErrorAttr(migrateErr))
 		return 1
 	}
 
@@ -130,15 +130,16 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 		return 1
 	}
 
-	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize, cache.WithTTL(cacheTTL))
+	lru, err := cache.NewShardedLRU[string, link.Link](cfg.CacheSize, cacheShards, cache.WithTTL(cacheTTL))
 	if err != nil {
 		logger.ErrorContext(ctx, "cache failed:", slog.Any("error", err))
 		return 1
 	}
 
+	metrics := observability.NewPrometheus()
 	service := link.NewService(
 		postgres.NewLinkStore(pool),
-		link.WithCache(lru),
+		link.WithCache(measuredCache{Cache: lru, metrics: metrics}),
 		link.WithCodeGenerator(shortid.NewCodeGenerator(rand.Reader)),
 	)
 
@@ -152,7 +153,8 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 
 	accounts := auth.NewService(userStore, tokens)
 	counters := click.NewCounters()
-	pipeline := click.NewPipeline(clickStore, click.WithSink(counters))
+	live := click.NewHub(click.WithHubMetrics(metrics))
+	pipeline := click.NewPipeline(clickStore, click.WithMetrics(metrics), click.WithSink(storedClicks{counters, live}))
 	pipeline.Start()
 
 	mac := hmac.New(sha256.New, []byte(cfg.JWTSecret))
@@ -172,6 +174,8 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 		rest.WithAccounts(accounts),
 		rest.WithIngester(pipeline),
 		rest.WithAggregator(counters),
+		rest.WithPublisher(live),
+		rest.WithMetrics(metrics),
 		rest.WithIPHashKey(ipHashKey),
 		rest.WithLogger(logger),
 		rest.WithReadiness(func(ctx context.Context) error {
@@ -182,15 +186,17 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 		}),
 	)
 
-	servers := []transport.Server{tcpServer, restServer}
+	adminServer := rest.NewAdminServer(cfg.AdminAddr, metrics.Handler(), logger)
+	servers := []transport.Server{tcpServer, restServer, adminServer}
 	started := 0
 	stopApp = func(shutdownCtx context.Context) error {
-		// Stop HTTP first so no new clicks arrive while the pipeline drains.
+		// Stop all listeners before draining the click pipeline.
 		var stopErr error
 		for i := started - 1; i >= 0; i-- {
 			stopErr = errors.Join(stopErr, servers[i].Shutdown(shutdownCtx))
 		}
 		stopErr = errors.Join(stopErr, pipeline.Shutdown(shutdownCtx))
+		live.Close()
 		counters.Close()
 		return stopErr
 	}
@@ -206,6 +212,31 @@ func run(ctx context.Context, args []string, env EnvLoader, stderr io.Writer) (e
 
 	<-ctx.Done()
 	return 0
+}
+
+// Both HTTP and TCP resolve links through the same cache.
+type measuredCache struct {
+	link.Cache
+	metrics observability.Metrics
+}
+
+func (c measuredCache) Get(code string) (link.Link, bool) {
+	l, hit := c.Cache.Get(code)
+	c.metrics.ObserveCacheLookup(hit)
+	return l, hit
+}
+
+// Both consumers see the same batches, only after MongoDB accepts them.
+type storedClicks struct {
+	counters click.BatchSink
+	live     click.Publisher
+}
+
+func (s storedClicks) Add(batch []click.Click) {
+	s.counters.Add(batch)
+	for _, event := range batch {
+		s.live.Publish(event)
+	}
 }
 
 func shutdown(stopApp, disconnectMongo func(context.Context) error) error {

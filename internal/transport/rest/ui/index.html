@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Linkforge</title>
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="preload" href="./vendor/manrope-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./app.css">
+  <script src="./analytics.js" defer></script>
+  <script src="./app.js" defer></script>
+  <script src="./vendor/alpine-csp.min.js" defer></script>
+</head>
+<body>
+<noscript>Enable JavaScript to use Linkforge.</noscript>
+<div x-data="workspace" x-cloak @hashchange.window="route" @keydown.escape.window="menu = false">
+  <main class="auth" x-show="!signedIn">
+    <section class="brand-panel" aria-label="Linkforge">
+      <div class="wordmark"><img src="./mark.svg" alt="">Linkforge</div>
+      <div class="art" aria-hidden="true">
+        <svg viewBox="0 0 600 480" class="orbits" fill="none">
+          <g stroke="#b8a9ff" stroke-width="1">
+            <ellipse cx="300" cy="240" rx="286" ry="144" transform="rotate(-24 300 240)" opacity=".32" />
+            <ellipse cx="300" cy="240" rx="264" ry="177" transform="rotate(-38 300 240)" opacity=".15" stroke-dasharray="4 7" />
+          </g>
+          <circle cx="80" cy="395" r="6" fill="#a585ff"/>
+          <circle cx="552" cy="105" r="4" fill="#ff986b"/>
+          <path d="M119 83q2 17 17 18-15 1-17 18-2-17-17-18 15-1 17-18" fill="#d1c6ff"/>
+          <path d="M494 325q2 21 20 22-18 1-20 22-2-21-20-22 18-1 20-22" fill="#ffad89"/>
+          <path d="M528 307q1 9 9 10-8 1-9 10-1-9-9-10 8-1 9-10" fill="#b299ff"/>
+          <path d="M97 146q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9" fill="#977cff"/>
+        </svg>
+        <img src="./chain.webp" width="1088" height="952" alt="">
+      </div>
+      <div class="tagline">Short links.<br><span>Live insights.</span></div>
+    </section>
+    <section class="auth-content">
+      <a class="docs" href="/docs/" target="_blank" rel="noopener"><svg class="icon" aria-hidden="true"><use href="./icons.svg#book"/></svg> API docs <svg class="icon" aria-hidden="true"><use href="./icons.svg#external"/></svg></a>
+      <form class="auth-form" @input="authError = ''" @submit.prevent="authenticate" method="post" novalidate>
+        <h1 x-text="signUp ? 'Create your account' : 'Welcome back'"></h1>
+        <p class="muted" x-text="signUp ? 'Start shortening links and tracking clicks.' : 'Sign in to manage your links and track clicks.'"></p>
+        <label for="email">Email address</label>
+        <div class="field">
+          <svg class="icon" aria-hidden="true"><use href="./icons.svg#mail"/></svg>
+          <input id="email" x-ref="email" type="email" name="email" autocomplete="email" placeholder="you@example.com" maxlength="254" x-model="email" required>
+        </div>
+        <label for="password">Password</label>
+        <div class="field">
+          <svg class="icon" aria-hidden="true"><use href="./icons.svg#lock"/></svg>
+          <input id="password" type="password" :type="reveal ? 'text' : 'password'" name="password" :autocomplete="signUp ? 'new-password' : 'current-password'" :placeholder="signUp ? 'Create a password' : 'Enter your password'" x-model="password" required>
+          <button class="icon-btn" type="button" @click="reveal = !reveal" :aria-label="reveal ? 'Hide password' : 'Show password'">
+            <span x-show="!reveal"><svg class="icon" aria-hidden="true"><use href="./icons.svg#eye"/></svg></span><span x-show="reveal"><svg class="icon" aria-hidden="true"><use href="./icons.svg#hide"/></svg></span>
+          </button>
+        </div>
+        <p class="hint" x-show="signUp">Use 8–72 bytes. Some characters take more than one byte.</p>
+        <p role="alert" class="error" x-show="authError" x-text="authError"></p>
+        <button class="primary submit" :disabled="busy">
+          <span x-text="authButton"></span><svg class="icon" aria-hidden="true"><use href="./icons.svg#arrow"/></svg>
+        </button>
+        <p class="switch">
+          <span x-text="signUp ? 'Already have an account?' : 'Don’t have an account?'"></span>
+          <a :href="signUp ? '#sign-in' : '#sign-up'" x-text="signUp ? 'Sign in' : 'Sign up'"></a>
+        </p>
+      </form>
+    </section>
+  </main>
+
+  <div class="workspace" x-show="signedIn">
+    <header>
+      <div class="shell header-inner">
+        <a class="wordmark" href="#links"><img src="./mark.svg" alt="">Linkforge</a>
+        <nav aria-label="Workspace">
+          <a href="#links" :aria-current="page === 'links' ? 'page' : false"><svg class="icon" aria-hidden="true"><use href="./icons.svg#link"/></svg> Links</a>
+          <a href="#analytics" :aria-current="page === 'analytics' ? 'page' : false"><svg class="icon" aria-hidden="true"><use href="./icons.svg#chart"/></svg> Analytics</a>
+          <a href="#live" aria-label="Live clicks" :aria-current="page === 'live' ? 'page' : false"><svg class="icon" aria-hidden="true"><use href="./icons.svg#live"/></svg> Live clicks <i class="dot" aria-hidden="true" :class="connection" :title="connectionLabel"></i></a>
+        </nav>
+        <div class="account" @click.outside="menu = false">
+          <button class="account-button" aria-label="Account menu" :aria-expanded="menu" @click="menu = !menu">
+            <span class="avatar" x-text="initial"></span>
+            <span class="username" x-text="email"></span><svg class="icon" aria-hidden="true"><use href="./icons.svg#down"/></svg>
+          </button>
+          <div class="popover" x-show="menu">
+            <p x-text="email"></p>
+            <a href="/docs/" target="_blank" rel="noopener" @click="menu = false"><svg class="icon" aria-hidden="true"><use href="./icons.svg#book"/></svg> API docs</a>
+            <button @click="logout"><svg class="icon" aria-hidden="true"><use href="./icons.svg#exit"/></svg> Sign out</button>
+          </div>
+        </div>
+      </div>
+    </header>
+    <main class="shell content">
+      <div class="headline">
+        <h1 x-text="pageTitle"></h1>
+        <button class="primary" @click="newLink"><svg class="icon" aria-hidden="true"><use href="./icons.svg#plus"/></svg> Create link</button>
+      </div>
+      <div role="alert" x-show="loadError" class="banner">
+        <svg class="icon" aria-hidden="true"><use href="./icons.svg#warning"/></svg><span x-text="loadError"></span><button @click="loadLinks">Retry</button>
+      </div>
+      <div x-show="loading" class="panel empty" role="status">Loading your links…</div>
+      <div x-show="showEmpty" class="panel empty hero">
+        <img src="./chain.webp" alt="" width="168" height="147">
+        <h2>Create your first short link</h2>
+        <p>Turn a long URL into a shareable link and see when people click it.</p>
+        <button class="primary" @click="newLink"><svg class="icon" aria-hidden="true"><use href="./icons.svg#plus"/></svg> Create your first link</button>
+      </div>
+      <div x-show="hasLinks">
+        <section x-show="page === 'links'">
+          <div class="summary">
+            <div class="panel"><span class="tile violet"><svg class="icon" aria-hidden="true"><use href="./icons.svg#link"/></svg></span><div><span>Total links</span><strong x-text="links.length"></strong></div></div>
+            <div class="panel"><span class="tile peach"><svg class="icon" aria-hidden="true"><use href="./icons.svg#cursor"/></svg></span><div><span>Clicks · 7 days</span><strong x-text="weekTotal"></strong></div></div>
+            <div class="panel"><span class="tile mint"><svg class="icon" aria-hidden="true"><use href="./icons.svg#live"/></svg></span><div><span>Active links</span><strong x-text="activeLinks.length"></strong></div></div>
+          </div>
+          <div class="panel">
+            <div class="tools">
+              <div class="field search"><svg class="icon" aria-hidden="true"><use href="./icons.svg#search"/></svg><input type="search" x-model="query" placeholder="Search links" aria-label="Search links"></div>
+              <div class="select">
+                <select aria-label="Filter by status" x-model="status">
+                  <option value="">All statuses</option><option>Active</option><option>Expired</option>
+                </select><svg class="icon" aria-hidden="true"><use href="./icons.svg#down"/></svg>
+              </div>
+              <button class="icon-btn" aria-label="Refresh links" title="Refresh links" @click="loadLinks"><svg class="icon" aria-hidden="true"><use href="./icons.svg#refresh"/></svg></button>
+            </div>
+            <div class="row labels" aria-hidden="true"><span>Short link</span><span>Clicks · 7d</span><span>Created</span><span>Status</span><span>Actions</span></div>
+            <template x-for="link in visibleLinks" :key="link.code">
+              <article class="row">
+                <div class="link-info">
+                  <span class="tile" :class="tone(link.code)"><svg class="icon" aria-hidden="true"><use href="./icons.svg#link"/></svg></span>
+                  <div>
+                    <div class="short">
+                      <a :href="shortURL(link.code)" :title="shortURL(link.code)" target="_blank" rel="noopener noreferrer" x-text="shortName(link.code)"></a>
+                      <button class="icon-btn" @click="copy(link.code)" :aria-label="'Copy ' + link.code" title="Copy short link"><svg class="icon" aria-hidden="true"><use href="./icons.svg#copy"/></svg></button>
+                    </div>
+                    <span class="target" x-text="link.target" :title="link.target"></span>
+                  </div>
+                </div>
+                <button class="count" @click="inspect(link.code)" :disabled="expired(link)" :title="countTitle(link)"><svg class="icon" aria-hidden="true"><use href="./icons.svg#cursor"/></svg> <span x-text="weekClicks(link)"></span></button>
+                <time :datetime="link.created_at" x-text="date(link.created_at)"></time>
+                <span class="badge" :title="expires(link)" :class="expired(link) ? 'expired' : ''" x-text="linkStatus(link)"></span>
+                <div class="actions">
+                  <button class="icon-btn" @click="inspect(link.code)" :disabled="expired(link)" :aria-label="'Analytics for ' + link.code" title="View analytics"><svg class="icon" aria-hidden="true"><use href="./icons.svg#chart"/></svg></button>
+                  <button class="icon-btn danger" @click="askDelete(link)" :aria-label="'Delete ' + link.code" title="Delete link"><svg class="icon" aria-hidden="true"><use href="./icons.svg#delete"/></svg></button>
+                </div>
+              </article>
+            </template>
+            <div class="empty" x-show="!visibleLinks.length">
+              <h2>No matching links</h2>
+              <button class="secondary" @click="clearFilters">Clear filters</button>
+            </div>
+            <div class="more" x-show="hasMore"><button class="secondary" @click="showMore">Show more links</button></div>
+          </div>
+          <p class="footnote">Counts include active links since the last server restart. Creation dates are in UTC.</p>
+        </section>
+
+        <section x-show="page === 'analytics'" x-effect="updateChart()">
+          <div class="filters">
+            <div class="select">
+              <select x-model="selected" aria-label="Link to analyze">
+                <option value="">All active links</option>
+                <template x-for="link in activeLinks" :key="link.code">
+                  <option :value="link.code" x-text="shortName(link.code)"></option>
+                </template>
+              </select><svg class="icon" aria-hidden="true"><use href="./icons.svg#down"/></svg>
+            </div>
+            <div class="ranges" aria-label="Date range">
+              <template x-for="range in ranges" :key="range.days">
+                <button @click="days = range.days" :aria-pressed="days === range.days" x-text="range.label"></button>
+              </template>
+            </div>
+            <button class="icon-btn" aria-label="Refresh analytics" title="Refresh analytics" @click="loadLinks"><svg class="icon" aria-hidden="true"><use href="./icons.svg#refresh"/></svg></button>
+          </div>
+          <div class="panel chart-panel">
+            <div class="chart-title">
+              <div><h2>Total clicks</h2><strong x-text="chartLabel"></strong></div>
+              <p class="chart-tip" aria-live="polite" x-text="tooltip"></p>
+            </div>
+            <div class="plot" x-show="statsReady">
+              <div class="grid-lines">
+                <template x-for="tick in chart.ticks" :key="tick"><div><span x-text="number(tick)"></span></div></template>
+              </div>
+              <div class="columns" @mouseleave="hover = null">
+                <template x-for="bin in chart.bins" :key="bin.start">
+                  <button :aria-label="bin.tip" @focus="hover = bin.tip" @blur="hover = null" @mouseenter="hover = bin.tip" @click="hover = bin.tip">
+                    <svg viewBox="0 0 28 200" preserveAspectRatio="none" aria-hidden="true">
+                      <rect x="0" :y="200 - bin.height" width="28" :height="bin.height" rx="2"></rect>
+                    </svg>
+                    <span x-text="bin.label"></span>
+                  </button>
+                </template>
+              </div>
+            </div>
+            <div class="empty" x-show="!statsReady" x-text="chartMessage"></div>
+          </div>
+          <div class="panel ranking">
+            <h2>Top links</h2>
+            <template x-for="(item, index) in chart.ranking" :key="item.code">
+              <button class="rank" @click="inspect(item.code)">
+                <span class="rank-number" x-text="index + 1"></span>
+                <span class="rank-label" x-text="shortName(item.code)"></span>
+                <progress :max="chart.peak" :value="item.count"></progress>
+                <strong x-text="number(item.count)"></strong><svg class="icon" aria-hidden="true"><use href="./icons.svg#external"/></svg>
+              </button>
+            </template>
+            <p class="muted" x-show="!chart.ranking.length" x-text="rankingMessage"></p>
+          </div>
+          <p class="footnote">UTC · Counts for active links since the last server restart. The graph includes the current hour or day.</p>
+        </section>
+      </div>
+      <section x-show="page === 'live'">
+        <div class="panel feed">
+          <div class="feed-header">
+            <span class="connection"><i class="dot" :class="connection"></i><strong x-text="connectionLabel"></strong></span>
+            <span x-text="sessionCount"></span>
+            <button class="secondary" x-show="connection === 'offline'" @click="connect">Reconnect</button>
+          </div>
+          <div class="empty" x-show="!feed.length">
+            <span class="tile violet"><svg class="icon" aria-hidden="true"><use href="./icons.svg#live"/></svg></span>
+            <h2 x-text="feedTitle"></h2>
+            <p x-text="feedHint"></p>
+            <a class="secondary" href="#links">View links <svg class="icon" aria-hidden="true"><use href="./icons.svg#arrow"/></svg></a>
+          </div>
+          <template x-for="event in feed" :key="event.id">
+            <article class="event">
+              <span class="tile" :class="tone(event.code)"><svg class="icon" aria-hidden="true"><use href="./icons.svg#cursor"/></svg></span>
+              <div class="link-info">
+                <div><strong x-text="shortName(event.code)"></strong>
+                  <span class="target" x-text="destination(event.code)"></span>
+                </div>
+              </div>
+              <time :datetime="event.at" x-text="eventTime(event.at)"></time>
+            </article>
+          </template>
+        </div>
+        <p class="footnote">Latest 100 clicks since you opened this page. Times are in UTC. Missed events aren’t replayed.</p>
+      </section>
+      <p class="banner" role="alert" x-show="showStatsError"><svg class="icon" aria-hidden="true"><use href="./icons.svg#warning"/></svg> Some counts are unavailable. <button @click="loadLinks">Retry</button></p>
+    </main>
+
+    <dialog x-ref="editor" aria-labelledby="create-title" @cancel="guardDialog" @close="resetEditor">
+      <div class="dialog-header">
+        <h2 id="create-title" x-text="created ? 'Your link is ready' : 'Create a link'"></h2>
+        <button class="icon-btn" aria-label="Close" @click="closeEditor" :disabled="busy"><svg class="icon" aria-hidden="true"><use href="./icons.svg#close"/></svg></button>
+      </div>
+      <form @input="editorError = ''" @submit.prevent="create" x-show="!created" method="post" novalidate>
+        <label for="target">Destination URL</label>
+        <div class="field"><svg class="icon" aria-hidden="true"><use href="./icons.svg#globe"/></svg><input id="target" x-ref="target" type="url" x-model="target" placeholder="https://example.com/your-page" autocomplete="off" required></div>
+        <label for="alias">Custom alias <small>Optional</small></label>
+        <div class="field"><span class="prefix" x-text="prefix"></span><input id="alias" x-model="alias" placeholder="my-link" maxlength="32" autocomplete="off" spellcheck="false"></div>
+        <p class="hint">Use 3–32 letters, numbers, hyphens or underscores. Leave blank for an automatic code.</p>
+        <label for="expiry">Expiration <small>Optional · local time</small></label>
+        <div class="field"><input type="datetime-local" x-model="expiry" id="expiry"></div>
+        <p role="alert" class="error" x-show="editorError" x-text="editorError"></p>
+        <footer><button type="button" class="secondary" @click="closeEditor" :disabled="busy">Cancel</button>
+          <button class="primary" :disabled="busy" x-text="busy ? 'Creating…' : 'Create link'"></button>
+        </footer>
+      </form>
+      <div x-show="created" class="success">
+        <label for="result">Short link</label>
+        <div class="field"><svg class="icon" aria-hidden="true"><use href="./icons.svg#link"/></svg><input readonly id="result" x-ref="result" :value="shortURL(created)" @click="selectResult"></div>
+        <p class="hint" x-text="target"></p>
+        <p role="status" x-show="editorError" x-text="editorError"></p>
+        <footer><button class="secondary" @click="closeEditor">Done</button>
+          <button class="primary" @click="copy(created)"><svg class="icon" aria-hidden="true"><use href="./icons.svg#copy"/></svg><span x-text="copied ? 'Copied!' : 'Copy link'"></span></button>
+        </footer>
+      </div>
+    </dialog>
+    <dialog x-ref="remove" aria-labelledby="delete-title" @cancel="guardDialog">
+      <div class="dialog-header"><h2 id="delete-title">Delete link?</h2>
+        <button class="icon-btn" aria-label="Cancel deletion" @click="cancelDelete" :disabled="busy"><svg class="icon" aria-hidden="true"><use href="./icons.svg#close"/></svg></button>
+      </div>
+      <p class="confirm-text"><strong x-text="shortName(removing)"></strong> will stop redirecting. This action cannot be undone.</p>
+      <p role="alert" class="error" x-show="editorError" x-text="editorError"></p>
+      <footer><button class="secondary" @click="cancelDelete" :disabled="busy">Cancel</button>
+        <button class="primary red" @click="deleteLink" :disabled="busy" x-text="busy ? 'Deleting…' : 'Delete link'"></button>
+      </footer>
+    </dialog>
+    <div role="status" class="toast" x-show="notice" x-text="notice"></div>
+  </div>
+</div>
+</body>
+</html>
