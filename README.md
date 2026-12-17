@@ -300,6 +300,23 @@ curl -fsS 'http://127.0.0.1:6060/debug/pprof/goroutine?debug=1'
 
 CPU samples show where the process spent CPU time during the capture. The heap profile estimates live allocations. The goroutine report groups current goroutines by stack. Only one CPU capture can run at a time. Shutting down the daemon stops active profiles so the click queue can drain.
 
+## Redirect load test
+
+The [17 December 2026 report](deploy/load/RESULTS.md) records three one-minute runs. All reached 5,000 valid redirects/s. One met the 5 ms client p99 target. MongoDB recorded all 910,922 measured clicks.
+
+Run from the repository root with Python 3, Docker Compose (tested with 2.31) and Go for profile inspection. Allow about five minutes. The [runner](deploy/load/run.py) creates a separate Docker project with a single application instance, PostgreSQL, MongoDB and Prometheus. It removes the temporary stack and its volumes on exit.
+
+```bash
+make load-test
+go tool pprof -top bin/load-test/cpu.prof
+```
+
+The [k6 scenario](deploy/load/redirects.js) cycles through 256 short codes created via REST. Each iteration requests one URL from the app on the Docker network and verifies both HTTP 302 and the expected `Location`. Redirect following is disabled. The [constant arrival rate](https://grafana.com/docs/k6/latest/using-k6/scenarios/executors/constant-arrival-rate/) is 5,100 requests/s to allow a small margin above the 5,000 RPS goal. The [test configuration](deploy/load/compose.yaml) uses `LF_LOG_LEVEL=warn` with click ingestion and metrics enabled.
+
+After a 10-second warm-up, each of three 60-second runs must meet both targets individually. The runner calculates RPS from valid redirects and actual elapsed time. It checks p99 ≤ 5 ms using the client-side sum of [blocked time and HTTP request duration](https://grafana.com/docs/k6/latest/using-k6/metrics/reference/) per request. It also checks for skipped iterations and reconciles k6 responses, server counters, cache lookups and saved MongoDB clicks after the workers flush. A separate 16-second run captures a 10-second CPU profile.
+
+`bin/load-test/results.json` contains the results for all five windows. A failed measured run results in a nonzero exit code. The warm-up and profiling windows are excluded from the performance decision.
+
 ## Web dashboard
 
 Run `docker compose up -d --build --wait` and open [Linkforge](http://localhost:8080/app/). The root path redirects to `/app/`. The path `/app` remains available as a short link.

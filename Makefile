@@ -22,6 +22,10 @@ cover: ## Report test coverage
 bench: ## Run benchmarks
 	cd pkg && go test -run '^$$' -bench . -benchmem ./...
 
+.PHONY: load-test
+load-test: ## Run the isolated redirect load test with Docker Compose and k6
+	python3 deploy/load/run.py
+
 .PHONY: vet
 vet: ## Run go vet
 	go vet ./...
