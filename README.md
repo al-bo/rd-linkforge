@@ -379,7 +379,7 @@ The [hub](internal/click/hub.go) delivers successful redirects after MongoDB acc
 
 ## Private images in GitHub Container Registry
 
-After a pull request is merged into `main`, the resulting push runs CI. Once both `check` and `lint` succeed, the `publish` job builds and pushes `ghcr.io/al-bo/linkforged:latest` and `ghcr.io/al-bo/linkforged:sha-<full-commit-SHA>`. Direct pushes to `main` also publish; pull requests and manual CI runs do not. Newer runs on the same ref cancel older runs so an outdated build does not publish after a newer one.
+Only pushes to `main`, including merges, can publish an image. After `check`, `lint` and both [image checks](#validation) pass, the `publish` job builds and pushes `ghcr.io/al-bo/linkforged:latest` and `ghcr.io/al-bo/linkforged:sha-<full-commit-SHA>`. A newer push to `main` cancels the previous run.
 
 Each image supports `linux/amd64` and `linux/arm64`. Go cross-compiles both binaries on the builder's native platform, so no QEMU setup is needed. The source and revision labels associate the image with this repository and its commit.
 
@@ -465,10 +465,10 @@ go test ./...
 Use `make test` to check both the application module and the separate `pkg` module with the race detector. Other development commands are:
 
 ```bash
-make            # vet, lint and test — the same gates CI runs
+make            # vet, lint and test both modules
 make build
 make test
-make cover
+make cover      # root module only
 make bench
 ```
 
@@ -537,7 +537,15 @@ The LRU hit performs no allocations. With a shared traversal buffer, the trie no
 
 ## Validation
 
-Run the checks from the repository root against disposable databases. The tests truncate `links` and `users`, reset their IDs and drop the MongoDB `clicks` collection.
+[GitHub Actions](.github/workflows/ci.yml) runs on pull requests, pushes to `main` and manual dispatches. Only the [publish job](#private-images-in-github-container-registry) can push images.
+
+- **Go checks** run formatting, build, vet and lint for both modules. `make ci-cover` runs uncached tests with `-race` against fresh PostgreSQL 16 and MongoDB 7 containers. Root packages run sequentially (`-p 1`) because the daemon and store tests reset the same data.
+- **Coverage** requires at least 75% of statements in `internal/` and 90% in `pkg/`. The [coverage check](.github/scripts/coverage.awk) counts covered statements across each directory and compares totals before rounding. The root report includes `cmd/`, which is excluded from the `internal/` threshold.
+- **Images** build locally on the runners for `linux/amd64` and `linux/arm64`. Each build must match its target platform and stay within 20,000,000 bytes as measured by `docker image inspect`.
+
+The run summary shows coverage and the size of each image. Download the `coverage` artifact within 14 days for the Go profiles, HTML reports and Markdown summary. Reports remain available when coverage falls below a threshold.
+
+To reproduce the Go checks, run these commands from the repository root. **Use disposable databases only.** The tests truncate `links` and `users`, reset their IDs and drop the MongoDB `clicks` collection.
 
 ```bash
 export LF_DEV_PG_PORT=15432 LF_DEV_MONGO_PORT=27018
@@ -546,15 +554,12 @@ export LF_TEST_PG_DSN=postgres://postgres:linkforge@127.0.0.1:15432/linkforge
 export LF_TEST_MONGO_URI=mongodb://127.0.0.1:27018
 make vet lint build
 gofmt -l .
-go test -p 1 -race -cover ./...
-(cd pkg && go test -race -cover ./...)
-go test -v ./internal/store/... | grep -c SKIP
-env -u LF_TEST_PG_DSN -u LF_TEST_MONGO_URI go test -race ./...
+make ci-cover
 docker compose -p rd-linkforge-test -f compose.yaml -f compose.dev.yaml down -v
 unset LF_TEST_PG_DSN LF_TEST_MONGO_URI LF_DEV_PG_PORT LF_DEV_MONGO_PORT
 ```
 
-`make check build` runs vet, lint, tests with the race detector, and builds in both modules. `gofmt -l .` should produce no output. With both test variables set, the store skip count should be zero. Without those variables, database tests call `t.Skip` and the remaining tests still pass; CI uses this mode. The root module's `go test ./...` and `make cover` do not include the nested `pkg` module, so its coverage must be checked separately.
+`gofmt -l .` should produce no output. `make ci-cover` requires both database variables and writes reports to `bin/coverage/`. Open `root.html` or `pkg.html` there to see coverage by source file. For local development without databases, `make test` skips integration tests when the corresponding variables are unset.
 
 Coverage measured on 2026-12-15 with Go 1.27.2 using `go test -race -count=1 -p 1 -cover ./... ./pkg/...` against disposable PostgreSQL 16 and MongoDB 7 instances. All tests passed. The table includes the Homework 7 thresholds and the retained TCP and CLI thresholds.
 
