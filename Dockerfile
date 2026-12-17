@@ -4,7 +4,10 @@ ARG TARGETOS
 ARG TARGETARCH
 
 WORKDIR /src
-COPY . .
+COPY go.mod go.sum go.work ./
+COPY pkg/ pkg/
+COPY internal/ internal/
+COPY cmd/linkforged/ cmd/linkforged/
 
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" \
     -o /out/linkforged ./cmd/linkforged

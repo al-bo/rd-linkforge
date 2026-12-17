@@ -13,7 +13,9 @@ go.work.sum
 
 # Local environment
 .env
-.env.local
+.env.*
+!.env.example
+secrets/
 
 # Editors / OS
 .idea/

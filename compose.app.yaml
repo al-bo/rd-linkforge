@@ -1,0 +1,34 @@
+# Standalone service for external databases. No demo services or fallback credentials.
+name: rd-linkforge-external
+services:
+  app:
+    build: .
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      LF_LOG_LEVEL: "${LF_LOG_LEVEL:-info}"
+      LF_TCP_ADDR: "127.0.0.1:7070"
+      LF_PG_DSN_FILE: /run/secrets/pg_dsn
+      LF_MONGO_URI_FILE: /run/secrets/mongo_uri
+      LF_JWT_SECRET_FILE: /run/secrets/jwt_secret
+    secrets:
+      - pg_dsn
+      - mongo_uri
+      - jwt_secret
+
+secrets:
+  pg_dsn:
+    file: ${LF_SECRETS_DIR:?Set LF_SECRETS_DIR to the secret directory}/pg_dsn
+  mongo_uri:
+    file: ${LF_SECRETS_DIR:?Set LF_SECRETS_DIR to the secret directory}/mongo_uri
+  jwt_secret:
+    file: ${LF_SECRETS_DIR:?Set LF_SECRETS_DIR to the secret directory}/jwt_secret

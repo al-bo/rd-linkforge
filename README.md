@@ -55,17 +55,11 @@ PostgreSQL keeps links and users durable and enforces their uniqueness; MongoDB 
 - `users`: UUID primary key; unique `users_email_key` on `lower(email)` makes email identity case-insensitive.
 - `links`: bigserial primary key; unique `code`; `links_owner_id_id_idx` on `(owner_id, id)` supports ordered cursor pagination.
 
-```bash
-docker compose up -d --wait postgres mongo
-export LF_TEST_PG_DSN=postgres://postgres:linkforge@localhost:5432/linkforge
-export LF_TEST_MONGO_URI=mongodb://localhost:27017
-make test
-docker compose up -d --build --wait
-```
+Run `docker compose up -d --build --wait` for the local demo. The database containers share an internal network with the app. Neither database publishes a host port. Use the [development override](#running-the-resolver-locally) for a host process and a [separate project](#validation) for tests that erase data.
 
 ## Environment configuration
 
-`linkforged` and `linkctl config` validate configuration from the environment. Values are trimmed. Unset, empty, and whitespace-only variables use the defaults below. Compose supplies both database addresses and a demo JWT secret for local development.
+`linkforged` and `linkctl config` validate configuration from the environment. Values are trimmed. Unset, empty, and whitespace-only variables use the defaults below. Each credential also accepts a file path via `LF_PG_DSN_FILE`, `LF_MONGO_URI_FILE` or `LF_JWT_SECRET_FILE`. Supply exactly one source per credential. Empty, unreadable or oversized files (over 64 KiB) fail validation.
 
 | Variable | Default | Validation |
 |---|---|---|
@@ -83,7 +77,7 @@ For example, using local demonstration values:
 ```bash
 LF_PG_DSN='local-demo-dsn' \
 LF_MONGO_URI='local-demo-uri' \
-LF_JWT_SECRET='development-only-secret-at-least-32-bytes' \
+LF_JWT_SECRET="$(openssl rand -hex 32)" \
 go run ./cmd/linkctl config
 ```
 
@@ -158,15 +152,38 @@ LF_LOG_LEVEL=debug go run ./cmd/linkctl import -in urls.txt -db links.jsonl
 go run -ldflags '-X main.version=1.0.0' ./cmd/linkctl version
 ```
 
+## Deployment and secrets
+
+The default [Compose stack](compose.yaml) is for local development. PostgreSQL uses a demo password and MongoDB runs without authentication inside the isolated database network. The app and optional Prometheus publish ports on `127.0.0.1`. Keep Docker current and use a host firewall. [Docker's port publishing guidance](https://docs.docker.com/engine/network/port-publishing/) describes a loopback isolation issue in Engine versions before 28.
+
+The one-shot `demo-key` container generates a random 32-byte signing key on first startup. Exit code 0 means initialization succeeded. The key survives restarts in the `demo-key` volume, mounted read-only by the app. After upgrading from the old fixed key, sign in again. Use `docker compose stop` to preserve the containers and database volumes.
+
+For external databases, use the standalone [app configuration](compose.app.yaml) with [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/). Prepare a private directory outside the repository with three files named `pg_dsn`, `mongo_uri` and `jwt_secret`. Use authenticated database connections with TLS and a separate random JWT key of at least 32 bytes. Generate the key once with `openssl rand -hex 32`. Ensure container UID 65532 can read the files. Keep the directory accessible only to the operator.
+
+```bash
+export LF_SECRETS_DIR="$HOME/.config/linkforge/secrets"
+docker compose -f compose.app.yaml up -d --build --wait
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+This standalone stack publishes HTTP on host loopback for a local HTTPS reverse proxy. It requires port 8080 to be free. TCP and diagnostics listen only inside the container. The app runs without Linux capabilities, with a read-only root filesystem and privilege escalation disabled. Recreate the app after rotating secrets.
+
+## Request limits
+
+Both HTTP listeners use a 5-second header timeout, a 10-second read timeout, a 15-second write timeout, a 60-second idle timeout and a [MaxHeaderBytes](https://pkg.go.dev/net/http#Server) setting of 16 KiB. JSON bodies are limited to 1 MiB, including trailing whitespace. Invalid bodies return `400 validation_failed`. JSON responses include `Cache-Control: no-store`.
+
+API calls and redirects give backend operations a 10-second context deadline. WebSocket sessions and pprof captures manage their own lifetimes. TCP lookups and response writes each have a 5-second deadline.
+
 ## Running the resolver locally
 
 Start the databases, then run the daemon in your terminal. The local daemon and the Compose app use the same ports (6060, 7070 and 8080), so run one at a time.
 
 ```bash
-docker compose up -d --wait postgres mongo
-export LF_PG_DSN=postgres://postgres:linkforge@localhost:5432/linkforge
-export LF_MONGO_URI=mongodb://localhost:27017
-export LF_JWT_SECRET=0123456789abcdef0123456789abcdef
+docker compose -p rd-linkforge-dev -f compose.yaml -f compose.dev.yaml up -d --wait postgres mongo
+export LF_PG_DSN=postgres://postgres:linkforge@127.0.0.1:5432/linkforge
+export LF_MONGO_URI=mongodb://127.0.0.1:27017
+export LF_JWT_SECRET="$(openssl rand -hex 32)"
+export LF_TCP_ADDR=127.0.0.1:7070 LF_HTTP_ADDR=127.0.0.1:8080
 go run ./cmd/linkforged
 ```
 
@@ -175,7 +192,7 @@ After the daemon logs `listening` for all three ports, run `go run ./cmd/linkctl
 You can now [import links through the API](#import-into-the-running-service) or insert a demonstration link directly into PostgreSQL.
 
 ```bash
-docker compose exec postgres psql -U postgres -d linkforge -c \
+docker compose -p rd-linkforge-dev -f compose.yaml -f compose.dev.yaml exec postgres psql -U postgres -d linkforge -c \
   "INSERT INTO links (code, target_url, owner_id) VALUES ('hello1', 'https://go.dev', 'u1') ON CONFLICT (code) DO NOTHING;"
 go run ./cmd/linkctl resolve hello1
 ```
@@ -369,6 +386,8 @@ cmd/
 
 Dockerfile                  multi-stage non-root service image
 compose.yaml                PostgreSQL, MongoDB, and the TCP/HTTP service
+compose.dev.yaml            optional local database ports for host development
+compose.app.yaml            standalone app with external database secrets
 .dockerignore               exclude Git metadata, credentials, local data
 
 pkg/                        reusable libraries — a separate Go module
@@ -504,15 +523,18 @@ The LRU hit performs no allocations. With a shared traversal buffer, the trie no
 Run the checks from the repository root against disposable databases. The tests truncate `links` and `users`, reset their IDs and drop the MongoDB `clicks` collection.
 
 ```bash
-docker compose up -d --wait postgres mongo
-export LF_TEST_PG_DSN=postgres://postgres:linkforge@localhost:5432/linkforge
-export LF_TEST_MONGO_URI=mongodb://localhost:27017
-make check build
+export LF_DEV_PG_PORT=15432 LF_DEV_MONGO_PORT=27018
+docker compose -p rd-linkforge-test -f compose.yaml -f compose.dev.yaml up -d --wait postgres mongo
+export LF_TEST_PG_DSN=postgres://postgres:linkforge@127.0.0.1:15432/linkforge
+export LF_TEST_MONGO_URI=mongodb://127.0.0.1:27018
+make vet lint build
 gofmt -l .
-go test -race -cover ./...
+go test -p 1 -race -cover ./...
 (cd pkg && go test -race -cover ./...)
 go test -v ./internal/store/... | grep -c SKIP
 env -u LF_TEST_PG_DSN -u LF_TEST_MONGO_URI go test -race ./...
+docker compose -p rd-linkforge-test -f compose.yaml -f compose.dev.yaml down -v
+unset LF_TEST_PG_DSN LF_TEST_MONGO_URI LF_DEV_PG_PORT LF_DEV_MONGO_PORT
 ```
 
 `make check build` runs vet, lint, tests with the race detector, and builds in both modules. `gofmt -l .` should produce no output. With both test variables set, the store skip count should be zero. Without those variables, database tests call `t.Skip` and the remaining tests still pass; CI uses this mode. The root module's `go test ./...` and `make cover` do not include the nested `pkg` module, so its coverage must be checked separately.

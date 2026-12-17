@@ -24,6 +24,7 @@ type errorDetail struct {
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
 }
@@ -39,7 +40,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(v); err != nil {
-		writeError(w, http.StatusBadRequest, "validation_failed", "the body must be a JSON object: "+err.Error())
+		writeError(w, http.StatusBadRequest, "validation_failed", "expected a valid JSON object of at most 1 MiB")
 		return false
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {

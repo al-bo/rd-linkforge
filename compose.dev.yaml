@@ -1,0 +1,13 @@
+# Optional database access for a Go process running on this machine.
+services:
+  postgres:
+    networks: [development]
+    ports:
+      - "127.0.0.1:${LF_DEV_PG_PORT:-5432}:5432"
+  mongo:
+    networks: [development]
+    ports:
+      - "127.0.0.1:${LF_DEV_MONGO_PORT:-27017}:27017"
+
+networks:
+  development:

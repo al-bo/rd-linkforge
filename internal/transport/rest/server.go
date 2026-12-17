@@ -156,10 +156,10 @@ func NewServer(addr string, links link.Shortener, opts ...Option) *Server {
 // Handler returns the routes, so that they can be tested without a network.
 func (s *Server) Handler() http.Handler {
 	if s.admin != nil {
-		return s.admin
+		return securityHeaders(s.admin)
 	}
 	router := chi.NewRouter()
-	router.Use(s.observeRequests)
+	router.Use(securityHeaders, s.observeRequests)
 
 	notFound := func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "route not found")
@@ -191,9 +191,10 @@ func (s *Server) Handler() http.Handler {
 		router.Get(routeLive, s.handleLive)
 	}
 
-	router.Get(routeRedirect, s.handleRedirect)
+	router.With(requestDeadline).Get(routeRedirect, s.handleRedirect)
 
 	router.Route("/api/v1", func(api chi.Router) {
+		api.Use(requestDeadline)
 		if s.accounts != nil {
 			api.Post(routeRegister, s.handleRegister)
 			api.Post(routeLogin, s.handleLogin)
@@ -242,6 +243,9 @@ func (s *Server) Start(ctx context.Context) error {
 		Handler:           s.Handler(),
 		IdleTimeout:       60 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 	}
 	if s.admin != nil {
 		// A long profile must leave time for the public listeners and click queue to drain.

@@ -23,7 +23,6 @@ func (s *Server) registerDocs(router chi.Router) {
 	// Keep /docs available as a short code. Only /docs/ serves the UI.
 	router.Get(routeDocs, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
-		w.Header().Set("Referrer-Policy", "no-referrer")
 		http.ServeFileFS(w, r, webFS, "docs/index.html")
 	})
 	router.Get(routeDocs+"init.js", webFile("docs/init.js"))
