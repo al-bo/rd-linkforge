@@ -2,7 +2,49 @@
 
 A URL shortener with live click analytics, built incrementally as the course project for **Golang for developers**.
 
-The design is specified in the project TDD. The repository contains a REST API, a TCP resolver, an operator CLI, the domain service, PostgreSQL and MongoDB adapters, and reusable libraries, alongside contracts for later milestones.
+## Quick start
+
+From the repository root with Docker Compose v2, start one server and both demo databases.
+
+```bash
+docker compose up -d --build --wait
+curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/readyz
+```
+
+Open the [dashboard](http://127.0.0.1:8080/app/) or [Swagger UI](http://127.0.0.1:8080/docs/). Follow the [demo walkthrough](#demo-walkthrough) to create links and track clicks. On a machine without the source tree, [run the published image](#run-the-published-image) instead.
+
+## Demo walkthrough
+
+Use a fresh local demo with both databases, started from [source](#quick-start) or [GHCR](#run-the-published-image). Run Compose commands from its directory. The examples assume the aliases are free.
+
+1. **Check readiness.** Run `docker compose ps`. PostgreSQL and MongoDB should be healthy. Open [healthz](http://127.0.0.1:8080/healthz) and [readyz](http://127.0.0.1:8080/readyz) to check the process and database connections.
+2. **Authenticate.** Register and log in through [Swagger UI](#swagger-ui). Check that registration returns an ID, email and creation time. Authorize with the returned token. Sign in to the [dashboard](http://127.0.0.1:8080/app/) with the same account. Access tokens last 15 minutes.
+3. **Create and manage links.** Try both successful examples of `POST /api/v1/links`. Keep the `go-docs` alias. Repeat the alias for `409 alias_taken` and submit the FTP example for `400 validation_failed`. List the links, fetch the auto-generated code, delete it and confirm it returns 404. Refresh the dashboard.
+4. **Test expiry.** In **Create link**, enter `https://go.dev/`, alias `short-ttl` and a local expiration one or two minutes in the future. After that time, `curl -i http://127.0.0.1:8080/short-ttl` should return 410. A timestamp already in the past would fail at creation.
+5. **Watch live clicks.** Open **Live clicks** and wait for the connection. Run these commands without following redirects. Expect two 302 responses with `Location: https://go.dev/doc/` and one 404. Only the two successful redirects should arrive over [WebSocket](#live-clicks).
+
+   ```bash
+   curl -i http://127.0.0.1:8080/go-docs
+   curl -i http://127.0.0.1:8080/go-docs
+   curl -i http://127.0.0.1:8080/never-created
+   ```
+
+6. **Compare counts.** In Swagger UI, call `GET /api/v1/links/{code}/stats` for `go-docs` with `granularity=hour` and then `day`. Each series should total two clicks. Compare `GET /api/v1/stats/top?n=5` with **Analytics**.
+7. **Try the CLI.** Follow [API import](#import-into-the-running-service) to import two links with the same account. Expect `PONG` from `go run ./cmd/linkctl ping` and `https://go.dev/doc/` from `go run ./cmd/linkctl resolve go-docs`. TCP lookups do not record clicks. On a host without Go, copy a `linkctl` binary built for that host and replace `go run ./cmd/linkctl` with `./linkctl` in these commands and the import example.
+8. **Inspect the server.** Check [metrics](http://127.0.0.1:6060/metrics) for `cache_hits_total` and `clicks_dropped_total`. Open [pprof](#pprof), inspect [HTTP logs](#http-request-logs) and compare with the [load test report](deploy/load/RESULTS.md). The optional [Prometheus](#prometheus) profile plots these counters.
+9. **Test graceful shutdown.** Make a third redirect and immediately stop the app. Check for `stopped`, exit code 0 and three matching documents. Start the app again and refresh **Analytics**. The link still exists and the process counters start at zero.
+
+   ```bash
+   curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/go-docs && docker compose stop app
+   docker compose logs --tail 10 app
+   docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -a -q app)"
+   docker compose exec -T mongo mongosh --quiet --eval \
+     'db.getSiblingDB("linkforge").clicks.countDocuments({code:"go-docs"})'
+   docker compose start app
+   curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/readyz
+   ```
+
+10. **Show test evidence.** Open the GitHub Actions run summary and its `coverage` artifact. For a local run, use the [validation instructions](#validation) with a separate pair of disposable databases.
 
 ## Current state
 
@@ -91,7 +133,7 @@ The input file contains one target URL per line. Blank lines and comments starti
 
 ### Import into the running service
 
-Start Linkforge with `docker compose up -d --build --wait`. Sign in through [Swagger UI](#swagger-ui) using `POST /api/v1/auth/login` and copy the raw `access_token` value. In Bash or Zsh, run the following commands from the repository root. Paste the token without quotes or a `Bearer` prefix when prompted. The terminal hides your input.
+With the local demo running, sign in through [Swagger UI](#swagger-ui) using `POST /api/v1/auth/login` and copy the raw `access_token` value. In Bash or Zsh, run the following commands from the repository root. Paste the token without quotes or a `Bearer` prefix when prompted. The terminal hides your input.
 
 ```bash
 go run ./cmd/linkctl ping
@@ -167,6 +209,84 @@ curl -fsS http://127.0.0.1:8080/readyz
 ```
 
 This standalone stack publishes HTTP on host loopback for a local HTTPS reverse proxy. It requires port 8080 to be free. TCP and diagnostics listen only inside the container. The app runs without Linux capabilities, with a read-only root filesystem and privilege escalation disabled. Recreate the app after rotating secrets.
+
+### Run the published image
+
+Use Docker with a Compose version that supports [`!reset`](https://docs.docker.com/reference/compose-file/merge/#reset-value) (tested with 2.31), a shell and `curl` on Linux or macOS. Once [CI has published the image](#private-images-in-github-container-registry), you can run the server without Go, a Dockerfile or a checkout.
+
+1. Create an empty directory and copy [compose.ghcr.yaml](compose.ghcr.yaml) into it. Choose **one** base file from the same revision and put it alongside the override.
+
+   | Setup | Base file | Additional requirements |
+   |---|---|---|
+   | Local demo with PostgreSQL and MongoDB | [compose.yaml](compose.yaml) | Free loopback ports 8080, 7070 and 6060. For optional monitoring, also copy [the Prometheus config](deploy/prometheus/prometheus.yml) to `deploy/prometheus/prometheus.yml`. |
+   | App with external databases | [compose.app.yaml](compose.app.yaml) | Free loopback port 8080 and the [three secret files](#deployment-and-secrets). Set `LF_SECRETS_DIR` to their absolute directory. |
+
+2. In this directory, create a file named `.env` with the following two lines. For external databases, change the first filename to `compose.app.yaml`. Compose reads this file on each run. The override removes the build step and selects the image. Leave `LF_IMAGE_TAG` unset in your shell so it does not override the file.
+
+   ```dotenv
+   COMPOSE_FILE=compose.yaml:compose.ghcr.yaml
+   LF_IMAGE_TAG=latest
+   ```
+
+3. Sign in with a GitHub username that can read the private package. Enter a personal access token (classic) with `read:packages` at the password prompt. Keep the token out of `.env`. Run all remaining commands from this directory.
+
+   ```bash
+   docker login ghcr.io
+   docker compose config --images
+   docker compose pull
+   docker compose up -d --no-build --pull never --wait
+   docker compose ps
+   curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/readyz
+   ```
+
+Expect `ghcr.io/al-bo/rd-linkforge:latest` in the image list and HTTP 200 with `{"status":"ready"}` once both databases respond. If readiness fails, check `docker compose logs --tail 50 app`. The demo also supports [the walkthrough](#demo-walkthrough).
+
+### Upgrade and roll back
+
+Use a published `sha-<full-commit-SHA>` tag to select a specific build. A pull of `latest` can select a different build later. Run the following steps in the deployment directory with the same Compose project and secrets.
+
+1. Before changing versions, get the current release tag from the running container. This also works if you started with `latest`.
+
+   ```bash
+   docker inspect --format 'sha-{{index .Config.Labels "org.opencontainers.image.revision"}}' "$(docker compose ps -q app)"
+   ```
+
+2. Set `LF_IMAGE_TAG` in `.env` to the printed `sha-` tag. Confirm it contains the full 40-character revision. Cache that exact image and save the working configuration. Keep the backup private. Check that the previous release supports any schema changes and back up your databases before upgrading.
+
+   ```bash
+   docker compose pull app && cp .env .env.previous
+   ```
+
+3. Change only `LF_IMAGE_TAG` in `.env` to the new published tag. Pull it before replacing the running server. Expect a brief interruption while the single app container restarts.
+
+   ```bash
+   docker compose pull app &&
+     docker compose up -d --no-deps --no-build --pull never --wait app &&
+     curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/readyz
+   ```
+
+4. If the release fails, restore the saved version. Keep the previous image in the local cache until you finish verification. If it has been removed, run `docker compose pull app` after restoring `.env` and before restarting.
+
+   ```bash
+   cp .env.previous .env &&
+     docker compose up -d --no-deps --no-build --pull never --wait app &&
+     curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/readyz
+   docker compose images app
+   ```
+
+Both operations replace only `app`. Check an existing link after each change. Database contents and migrations stay in place.
+
+### What survives a restart
+
+| State | After restarting or replacing only `app` |
+|---|---|
+| Accounts, password hashes, links, aliases and expiry dates | Remain in PostgreSQL. |
+| Raw redirect clicks | Remain in MongoDB until the 90-day TTL expires. On SIGTERM the server attempts to flush the queue within 15 seconds. A forced stop can lose pending events. |
+| Statistics and cache | Hourly and daily counts, top links, process metrics and the LRU reset. The server does not replay stored clicks into the counters. |
+| Access tokens and live connections | Unexpired tokens still work with the same signing key. TCP and WebSocket connections close. The dashboard reconnects without replaying missed events. |
+| Signing key and monitoring history | The demo keeps the key in `demo-key` and optional Prometheus history in `prometheus-data`. External deployments use the supplied key file. |
+
+Use `docker compose stop` followed by `docker compose start` to pause and resume the local demo. The database images use **anonymous volumes**. After [`docker compose down`](https://docs.docker.com/reference/cli/docker/compose/down/) a subsequent `up` does not automatically reattach those volumes. Avoid `down` for upgrades. Adding `-v` also deletes attached volumes, including the demo key and any active monitoring volume. External databases are managed separately.
 
 ## Request limits
 
@@ -255,10 +375,10 @@ Responses below 400 use `INFO`, 4xx responses use `WARN` and 5xx responses use `
 
 ## Prometheus
 
-`linkforged` serves [raw metrics](http://127.0.0.1:6060/metrics) on the admin listener. Start the optional Prometheus server with the Compose profile below.
+`linkforged` serves [raw metrics](http://127.0.0.1:6060/metrics) on the admin listener. With the local demo running, start the optional Prometheus server using the Compose profile below.
 
 ```bash
-docker compose --profile monitoring up -d --build --wait
+docker compose --profile monitoring up -d --no-deps --wait prometheus
 curl -fsS http://127.0.0.1:6060/metrics
 docker compose --profile monitoring exec prometheus promtool check config /etc/prometheus/prometheus.yml
 ```
@@ -319,7 +439,7 @@ After a 10-second warm-up, each of three 60-second runs must meet both targets i
 
 ## Web dashboard
 
-Run `docker compose up -d --build --wait` and open [Linkforge](http://localhost:8080/app/). The root path redirects to `/app/`. The path `/app` remains available as a short link.
+With the service running, open [Linkforge](http://127.0.0.1:8080/app/). The root path redirects to `/app/`. The path `/app` remains available as a short link.
 
 Select **Sign up** to register and sign in automatically, or **Sign in** to use an existing account. The browser keeps your email and access token in the tab’s `sessionStorage`. Sign out from the account menu to clear them. When the token expires, sign in again.
 
@@ -331,7 +451,7 @@ Go embeds the [dashboard files](internal/transport/rest/ui), including [Alpine.j
 
 ## Swagger UI
 
-Run `docker compose up -d --build --wait` and open [Swagger UI](http://localhost:8080/docs/). Keep the trailing slash. The path `/docs` is available as a short link. The Go binary includes the [UI files](internal/transport/rest/docs/swagger-ui/README.md) and serves the [OpenAPI document](internal/transport/rest/openapi.yaml) at `/openapi.yaml`. Requests use the same host and port as the page.
+With the service running, open [Swagger UI](http://127.0.0.1:8080/docs/). Keep the trailing slash. The path `/docs` is available as a short link. The Go binary includes the [UI files](internal/transport/rest/docs/swagger-ui/README.md) and serves the [OpenAPI document](internal/transport/rest/openapi.yaml) at `/openapi.yaml`. Requests use the same host and port as the page.
 
 Expand an operation, select **Try it out**, edit the request and click **Execute**. These requests use the running service and its databases.
 
@@ -385,14 +505,14 @@ Each image supports `linux/amd64` and `linux/arm64`. Go cross-compiles both bina
 
 Publishing uses the workflow's automatic `GITHUB_TOKEN` with `packages: write`; no additional publishing secret is required. GHCR creates new packages as **private**, independently of the repository's visibility. Before publishing, CI checks package metadata and refuses a visible package whose visibility is not `private`; API errors other than 404 also stop publication. A 404 is allowed for first publication or a package the token cannot read, but existing packages still require write access. Keep the package private in its GitHub settings; public packages cannot be changed back to private. See [GitHub's visibility documentation](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
 
-To pull the private image locally, use a personal access token **(classic)** with `read:packages` and access to the package. Set `GHCR_TOKEN` in your local shell, then run:
+See [Run the published image](#run-the-published-image) for interactive login and [Upgrade and roll back](#upgrade-and-roll-back) for pinned releases. For a standalone pull with an existing `GHCR_TOKEN` that has `read:packages` access, use the following commands.
 
 ```bash
 printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u al-bo --password-stdin
 docker pull ghcr.io/al-bo/rd-linkforge:latest
 ```
 
-The published image uses the same environment variables and TCP port as the Compose app service. If the package already exists but belongs to a different repository, grant this repository access under the package's **Manage Actions access** settings before publishing.
+If the package already exists but belongs to a different repository, grant this repository access under the package's **Manage Actions access** settings before publishing.
 
 ## Layout
 
@@ -405,6 +525,7 @@ Dockerfile                  multi-stage non-root service image
 compose.yaml                PostgreSQL, MongoDB, and the TCP/HTTP service
 compose.dev.yaml            optional local database ports for host development
 compose.app.yaml            standalone app with external database secrets
+compose.ghcr.yaml           published image override for either base stack
 .dockerignore               exclude Git metadata, credentials, local data
 
 pkg/                        reusable libraries — a separate Go module

@@ -1,0 +1,5 @@
+# Layer over compose.yaml or compose.app.yaml to run the published server.
+services:
+  app:
+    build: !reset null
+    image: ghcr.io/al-bo/rd-linkforge:${LF_IMAGE_TAG:-latest}
